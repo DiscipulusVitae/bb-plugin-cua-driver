@@ -16,6 +16,15 @@ import {
 } from "./host.js";
 import type { McpChild } from "./src/mcp-client.js";
 
+function releaseOkStdout(args: readonly string[]): string {
+  return JSON.stringify({
+    released: true,
+    ownerId: args[args.indexOf("--owner") + 1] ?? "",
+    leaseId: args[args.indexOf("--lease") + 1] ?? "",
+    generation: args[args.indexOf("--generation") + 1] ?? "",
+  });
+}
+
 function fakeMcpServer(tools: Array<{ name: string; inputSchema: Record<string, unknown> }>) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -678,7 +687,7 @@ describe("cua host entry", () => {
         }
         if (args[0] === "release") {
           helperRunning = false;
-          return { code: 0, stdout: "", stderr: "" };
+          return { code: 0, stdout: releaseOkStdout(args), stderr: "" };
         }
       }
       if (command === "ps") {
@@ -805,7 +814,7 @@ describe("cua host entry", () => {
         }
         if (args[0] === "release") {
           helperRunning = false;
-          return { code: 0, stdout: "", stderr: "" };
+          return { code: 0, stdout: releaseOkStdout(args), stderr: "" };
         }
       }
       if (command === "ps") return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver ${daemonArgs}\n`, stderr: "" };
@@ -989,7 +998,7 @@ describe("cua host entry", () => {
           }
           if (gen === `gen-${currentGenNum}`) helperRunning = false;
           timeline.push(`release:done:${gen}`);
-          return { code: 0, stdout: "", stderr: "" };
+          return { code: 0, stdout: releaseOkStdout(args), stderr: "" };
         }
       }
       if (command === "ps") {
@@ -1132,7 +1141,7 @@ describe("cua host entry", () => {
       }
       if (command === helperBin && args[0] === "release") {
         helperMode = "idle";
-        return { code: 0, stdout: "", stderr: "" };
+        return { code: 0, stdout: releaseOkStdout(args), stderr: "" };
       }
       if (command === "ps") return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver serve --socket ${sockPath}\n`, stderr: "" };
       if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
@@ -1314,7 +1323,7 @@ describe("cua host entry", () => {
             pid: args[args.indexOf("--pid") + 1] ?? "",
           });
           helperRunning = false;
-          return { code: 0, stdout: "", stderr: "" };
+          return { code: 0, stdout: releaseOkStdout(args), stderr: "" };
         }
       }
       if (command === "ps") {
@@ -1381,10 +1390,11 @@ describe("cua host entry", () => {
       pid: "123",
     });
 
-    // Release failure surfaces explicitly on disconnect and marks status unavailable rather than claiming clean standby
+    // Release failure surfaces explicitly on disconnect, RETAINS recoverable lease, and succeeds on subsequent dispose/retry
     statusOverride = null;
     helperRunning = false;
     await odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    releasedCalls.length = 0;
     releaseFails = true;
     await expect(odHarness.experimental_call("disconnect", null)).rejects.toThrow(/release failed/i);
     helperRunning = false;
@@ -1392,6 +1402,99 @@ describe("cua host entry", () => {
     expect(afterFailedRelease).toMatchObject({ ready: false, health: { overall: "unavailable" } });
     releaseFails = false;
     await odHarness.experimental_dispose();
+    expect(releasedCalls).toContainEqual({
+      owner: "bb-host-v7-A",
+      lease: lastEnsureLease,
+      gen: "g1",
+      sock: sockA,
+      pid: "123",
+    });
+
+    // V8 #1 & #3: recoverable_orphan recovers via ensure, busy fails closed, empty/missing-generation release fails closed retaining lease
+    let orphanReleaseOverride: string | null = null;
+    const recExec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin) {
+        if (args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify(
+              helperRunning
+                ? {
+                    active: true,
+                    state: "owned",
+                    ownerId: "bb-host-v8-rec",
+                    leaseId: lastEnsureLease,
+                    socketPath: sockA,
+                    pid: 123,
+                    generation: "g-rec",
+                  }
+                : { active: true, state: "recoverable_orphan", ownerId: "dead-prev", leaseId: "dead-L1", generation: "g-dead" },
+            ),
+            stderr: "",
+          };
+        }
+        if (args[0] === "ensure") {
+          expect(args).toContain("--owner-pid");
+          helperRunning = true;
+          lastEnsureOwner = args[args.indexOf("--owner") + 1] ?? "";
+          lastEnsureLease = args[args.indexOf("--lease") + 1] ?? "";
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ownerId: lastEnsureOwner, leaseId: lastEnsureLease, socketPath: sockA, pid: 123, generation: "g-rec" }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "release") {
+          if (orphanReleaseOverride !== null) return { code: 0, stdout: orphanReleaseOverride, stderr: "" };
+          helperRunning = false;
+          return { code: 0, stdout: releaseOkStdout(args), stderr: "" };
+        }
+      }
+      if (command === "ps") return { code: 0, stdout: `1002 123 /home/d/.local/bin/cua-driver serve --socket ${sockA}\n`, stderr: "" };
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: `socket: ${sockA}\npid: 123\n`, stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    helperRunning = false;
+    const recHost = deps({
+      platform: "linux",
+      uid: 1002,
+      hostOwnerId: "bb-host-v8-rec",
+      ownerPid: process.pid,
+      ownerStartTicks: "5555",
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec: recExec,
+      server: odServer,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: 123,
+        startTimeTicks: "111",
+        socketPath,
+      }),
+    });
+    const recHarness = experimental_createHostEntryHarness(recHost.entry);
+    // status on recoverable_orphan stays standby without invoking ensure
+    expect(await recHarness.experimental_call("status", { probeDaemon: true })).toMatchObject({
+      daemonRunning: false,
+      ready: false,
+      health: { overall: "standby" },
+    });
+    expect(recExec).not.toHaveBeenCalledWith(helperBin, expect.arrayContaining(["ensure"]), expect.any(Number));
+    // callTool recovers the crashed orphan via ensure
+    await expect(recHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).resolves.toMatchObject({
+      isError: false,
+    });
+    // Empty stdout or missing generation from release MUST fail closed and retain recoverable lease
+    orphanReleaseOverride = "";
+    await expect(recHarness.experimental_call("disconnect", null)).rejects.toThrow(/empty stdout/i);
+    orphanReleaseOverride = JSON.stringify({ released: true, ownerId: "bb-host-v8-rec", leaseId: lastEnsureLease });
+    await expect(recHarness.experimental_call("disconnect", null)).rejects.toThrow(/generation mismatch/i);
+    // Clear override -> subsequent dispose recovers retained lease cleanly
+    orphanReleaseOverride = null;
+    await recHarness.experimental_dispose();
+    expect(helperRunning).toBe(false);
 
     // 3. dispose() waits for delayed ensure and releases orphan before resolving
     releasedCalls.length = 0;

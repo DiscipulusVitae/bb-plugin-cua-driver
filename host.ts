@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { access, readdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
@@ -28,7 +29,8 @@ export const PLUGIN_VERSION = "0.3.0";
 const BINARY_CACHE_MS = 60_000;
 const PROBE_TIMEOUT_MS = 8_000;
 const GRANT_TIMEOUT_MS = 120_000;
-const DAEMON_START_TIMEOUT_MS = 10_000;
+const DAEMON_START_TIMEOUT_MS = 22_000;
+const ON_DEMAND_RELEASE_TIMEOUT_MS = 12_000;
 const DEFAULT_IDLE_DISCONNECT_MS = 10 * 60_000;
 const STRUCTURED_TEXT_LIMIT = 200_000;
 const INSTALL_TAIL_LINES = 80;
@@ -63,6 +65,8 @@ export interface HostDependencies {
   readonly homeDir: string;
   readonly uid?: number | null;
   readonly hostOwnerId?: string;
+  readonly ownerPid?: number;
+  readonly ownerStartTicks?: string | null;
   readonly idleDisconnectMs?: number;
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -430,6 +434,8 @@ class NonRetryableHostError extends Error {}
 
 type HelperStatusResult =
   | { readonly status: "idle" }
+  | { readonly status: "recoverable_orphan"; readonly summary: string }
+  | { readonly status: "busy"; readonly summary: string }
   | {
       readonly status: "active";
       readonly ownerId: string;
@@ -440,9 +446,29 @@ type HelperStatusResult =
     }
   | { readonly status: "error"; readonly summary: string };
 
+function readOwnProcStartTicksSync(platform: NodeJS.Platform): string | null {
+  if (platform !== "linux") return null;
+  try {
+    const raw = readFileSync("/proc/self/stat", "utf8");
+    const closeParen = raw.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const ticks = raw.slice(closeParen + 2).trim().split(/\s+/)[19];
+    return ticks !== undefined && /^\d+$/.test(ticks) ? ticks : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createCuaHostEntry(deps: HostDependencies) {
   const idleDisconnectMs = deps.idleDisconnectMs ?? DEFAULT_IDLE_DISCONNECT_MS;
   const hostOwnerId = deps.hostOwnerId ?? `bb-host-${randomUUID()}`;
+  const hostOwnerPid = deps.ownerPid ?? process.pid;
+  const hostOwnerStartTicks =
+    deps.ownerStartTicks !== undefined
+      ? deps.ownerStartTicks
+      : hostOwnerPid === process.pid
+        ? readOwnProcStartTicksSync(deps.platform)
+        : null;
   let binaryCache: { path: string | null; at: number } | null = null;
   let client: McpStdioClient | null = null;
   let connecting: Promise<McpStdioClient> | null = null;
@@ -506,6 +532,24 @@ export function createCuaHostEntry(deps: HostDependencies) {
     if (typeof parsed.active !== "boolean") {
       return { status: "error", summary: "On-demand CUA runtime helper status missing boolean active field." };
     }
+    const rawState = typeof parsed.state === "string" ? parsed.state.trim() : null;
+    if (rawState === "error") {
+      const msg = typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error.trim() : "On-demand CUA runtime helper reported error.";
+      return { status: "error", summary: msg };
+    }
+    if (rawState === "recoverable_orphan") {
+      return {
+        status: "recoverable_orphan",
+        summary: "Previous CUA runtime owner exited; runtime will recover automatically on the next CUA tool call.",
+      };
+    }
+    if (rawState === "busy") {
+      const ownerLabel = typeof parsed.ownerId === "string" && parsed.ownerId.trim().length > 0 ? parsed.ownerId.trim() : "another owner";
+      return {
+        status: "busy",
+        summary: `On-demand CUA runtime is busy under ${ownerLabel}.`,
+      };
+    }
     if (!parsed.active) {
       return { status: "idle" };
     }
@@ -522,7 +566,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
     }
     if (ownerId !== hostOwnerId) {
       return {
-        status: "error",
+        status: "busy",
         summary: `On-demand CUA runtime active status belongs to a different owner (${ownerId}).`,
       };
     }
@@ -547,7 +591,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
           "--pid",
           String(targetLease.pid),
         ],
-        PROBE_TIMEOUT_MS,
+        ON_DEMAND_RELEASE_TIMEOUT_MS,
       );
     } catch (error) {
       const detail = `On-demand CUA runtime release exec failed (${targetLease.leaseId}): ${
@@ -564,36 +608,44 @@ export function createCuaHostEntry(deps: HostDependencies) {
       throw new NonRetryableHostError(detail);
     }
     const trimmedStdout = res.stdout.trim();
-    if (trimmedStdout.startsWith("{")) {
-      let parsed: Record<string, unknown>;
-      try {
-        const raw: unknown = JSON.parse(trimmedStdout);
-        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-          throw new Error("non-object JSON");
-        }
-        parsed = raw as Record<string, unknown>;
-      } catch {
-        const detail = `On-demand CUA runtime release returned invalid JSON (${targetLease.leaseId}).`;
-        lastReleaseError = detail;
-        throw new NonRetryableHostError(detail);
+    if (trimmedStdout.length === 0) {
+      const detail = `On-demand CUA runtime release returned empty stdout (${targetLease.leaseId}); expected JSON confirmation.`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(trimmedStdout);
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        throw new Error("non-object JSON");
       }
-      if (parsed.released === false) {
-        const detail = `On-demand CUA runtime release refused cleanup (${targetLease.leaseId}): ${
-          typeof parsed.error === "string" ? parsed.error : "released=false"
-        }`;
-        lastReleaseError = detail;
-        throw new NonRetryableHostError(detail);
-      }
-      if (typeof parsed.ownerId === "string" && parsed.ownerId.trim() !== targetLease.ownerId) {
-        const detail = `On-demand CUA runtime release ownerId mismatch (expected ${targetLease.ownerId}, got ${parsed.ownerId}).`;
-        lastReleaseError = detail;
-        throw new NonRetryableHostError(detail);
-      }
-      if (typeof parsed.leaseId === "string" && parsed.leaseId.trim() !== targetLease.leaseId) {
-        const detail = `On-demand CUA runtime release leaseId mismatch (expected ${targetLease.leaseId}, got ${parsed.leaseId}).`;
-        lastReleaseError = detail;
-        throw new NonRetryableHostError(detail);
-      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      const detail = `On-demand CUA runtime release returned invalid non-JSON stdout (${targetLease.leaseId}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (parsed.released !== true) {
+      const detail = `On-demand CUA runtime release did not confirm released=true (${targetLease.leaseId}): ${
+        typeof parsed.error === "string" ? parsed.error : String(parsed.released)
+      }`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (typeof parsed.ownerId !== "string" || parsed.ownerId.trim() !== targetLease.ownerId) {
+      const detail = `On-demand CUA runtime release ownerId mismatch (expected ${targetLease.ownerId}, got ${String(parsed.ownerId)}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (typeof parsed.leaseId !== "string" || parsed.leaseId.trim() !== targetLease.leaseId) {
+      const detail = `On-demand CUA runtime release leaseId mismatch (expected ${targetLease.leaseId}, got ${String(parsed.leaseId)}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (typeof parsed.generation !== "string" || parsed.generation.trim() !== targetLease.generation) {
+      const detail = `On-demand CUA runtime release generation mismatch (expected ${targetLease.generation}, got ${String(parsed.generation)}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
     }
     lastReleaseError = null;
   }
@@ -604,14 +656,14 @@ export function createCuaHostEntry(deps: HostDependencies) {
     return runSerializedRuntimeOp(async () => {
       if (expectedLease !== undefined) {
         if (ownedLease?.leaseId !== expectedLease.leaseId) return;
-        ownedLease = null;
         await releaseLeaseNow(helperBin, expectedLease);
+        ownedLease = null;
         return;
       }
       if (ownedLease !== null) {
         const current = ownedLease;
-        ownedLease = null;
         await releaseLeaseNow(helperBin, current);
+        ownedLease = null;
       }
     });
   }
@@ -626,8 +678,13 @@ export function createCuaHostEntry(deps: HostDependencies) {
     if (externalDisconnectEpoch !== options.entryExternalEpoch) {
       throw new NonRetryableHostError("Cua Driver connection was disconnected or revoked while connecting.");
     }
+    if (ownedLease !== null && lastReleaseError !== null) {
+      const pendingRelease = ownedLease;
+      await releaseLeaseNow(endpoint.helperBin, pendingRelease);
+      ownedLease = null;
+    }
     const status = await inspectHelperStatus(endpoint);
-    if (status.status === "error") {
+    if (status.status === "error" || status.status === "busy") {
       throw new NonRetryableHostError(status.summary);
     }
     if (status.status === "active") {
@@ -644,8 +701,8 @@ export function createCuaHostEntry(deps: HostDependencies) {
         ownedLease.generation !== status.generation
       ) {
         const staleLease = ownedLease;
-        ownedLease = null;
         await releaseLeaseNow(endpoint.helperBin, staleLease).catch(() => undefined);
+        if (lastReleaseError === null) ownedLease = null;
         throw new NonRetryableHostError(
           `On-demand CUA lease mismatch (owned ${staleLease.leaseId}/${staleLease.generation}, active ${status.leaseId}/${status.generation}).`,
         );
@@ -657,11 +714,17 @@ export function createCuaHostEntry(deps: HostDependencies) {
     }
     leaseSeq += 1;
     const candidateLeaseId = `${hostOwnerId}-L${String(leaseSeq)}`;
-    const res = await deps.exec(
-      endpoint.helperBin,
-      ["ensure", "--owner", hostOwnerId, "--lease", candidateLeaseId],
-      DAEMON_START_TIMEOUT_MS,
-    );
+    const ensureArgs = [
+      "ensure",
+      "--owner",
+      hostOwnerId,
+      "--lease",
+      candidateLeaseId,
+      "--owner-pid",
+      String(hostOwnerPid),
+      ...(hostOwnerStartTicks !== null ? ["--owner-start-ticks", hostOwnerStartTicks] : []),
+    ];
+    const res = await deps.exec(endpoint.helperBin, ensureArgs, DAEMON_START_TIMEOUT_MS);
     if (res.code !== 0) {
       throw new NonRetryableHostError(
         `On-demand CUA runtime helper failed: ${res.stderr.trim() || res.stdout.trim() || String(res.code)}`,
@@ -1215,15 +1278,15 @@ export function createCuaHostEntry(deps: HostDependencies) {
         }
       }
 
-      if (helperStatus?.status === "error") {
-        base.daemonRunning = false;
+      if (helperStatus?.status === "error" || helperStatus?.status === "busy") {
+        base.daemonRunning = helperStatus.status === "busy";
         base.ready = false;
         base.health = {
           overall: "unavailable",
           summary: helperStatus.summary,
         };
         errors.push(helperStatus.summary);
-      } else if (helperStatus?.status === "idle") {
+      } else if (helperStatus?.status === "idle" || helperStatus?.status === "recoverable_orphan") {
         base.daemonRunning = false;
         base.ready = false;
         if (lastReleaseError !== null) {
@@ -1235,7 +1298,10 @@ export function createCuaHostEntry(deps: HostDependencies) {
         } else {
           base.health = {
             overall: "standby",
-            summary: "On-demand CUA runtime is idle (starts on first CUA tool call).",
+            summary:
+              helperStatus.status === "recoverable_orphan"
+                ? helperStatus.summary
+                : "On-demand CUA runtime is idle (starts on first CUA tool call).",
           };
         }
       } else {
@@ -1496,11 +1562,11 @@ export function createCuaHostEntry(deps: HostDependencies) {
         if (input.name === "end_session" && (client === null || client.isClosed)) {
           if (endpoint.mode === "on-demand") {
             const currentHelper = await inspectHelperStatus(endpoint);
-            if (currentHelper.status === "idle") {
+            if (currentHelper.status === "idle" || currentHelper.status === "recoverable_orphan") {
               return { content: [{ type: "text", text: "session already ended (on-demand runtime idle)" }], isError: false };
             }
-            if (currentHelper.status === "error") {
-              throw new Error(currentHelper.summary);
+            if (currentHelper.status === "error" || currentHelper.status === "busy") {
+              throw new NonRetryableHostError(currentHelper.summary);
             }
           }
         }
@@ -1657,7 +1723,7 @@ async function defaultInspectSocketOwner(socketPath: string): Promise<SocketOwne
 
 function execCommand(command: string, args: readonly string[], timeoutMs: number): Promise<ExecResult> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       command,
       [...args],
       { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
@@ -1671,6 +1737,7 @@ function execCommand(command: string, args: readonly string[], timeoutMs: number
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });
       },
     );
+    child.stdin?.end();
   });
 }
 
