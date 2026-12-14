@@ -53,6 +53,7 @@ export const driverEndpointSchema = z
     mode: z.enum(["default", "static", "on-demand"]),
     socketPath: z.string().nullable(),
     generation: z.string().nullable(),
+    supportsExistingProfileGrant: z.boolean().optional(),
   })
   .strict();
 export type DriverEndpoint = z.infer<typeof driverEndpointSchema>;

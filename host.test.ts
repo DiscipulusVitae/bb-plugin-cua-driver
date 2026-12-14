@@ -12,6 +12,7 @@ import {
   parseWindowsDaemonGrants,
   resolveHostEndpoint,
   type ExecResult,
+  type SocketOwnerProvenance,
 } from "./host.js";
 import type { McpChild } from "./src/mcp-client.js";
 
@@ -517,7 +518,15 @@ describe("cua host entry", () => {
       exec,
     });
     const harness = experimental_createHostEntryHarness(entry);
-    const endRes = await harness.experimental_call("callTool", { name: "end_session", arguments: {}, grants: [] });
+    await expect(
+      harness.experimental_call("callTool", { name: "end_session", arguments: {}, grants: [] }),
+    ).rejects.toThrow(/scoped session/i);
+    const endRes = await harness.experimental_call("callTool", {
+      name: "end_session",
+      arguments: {},
+      session: "bb-owned",
+      grants: [],
+    });
     expect(endRes.isError).toBe(false);
     expect(exec).not.toHaveBeenCalledWith(helperBin, expect.arrayContaining(["ensure"]), expect.any(Number));
     await harness.experimental_dispose();
@@ -539,6 +548,12 @@ describe("cua host entry", () => {
       homeDir: "/home/d",
       exec,
       server,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: 4444,
+        startTimeTicks: "9001",
+        socketPath,
+      }),
     });
     const harness = experimental_createHostEntryHarness(entry);
     const failedHealthStatus = await harness.experimental_call("status", { probeDaemon: true });
@@ -616,6 +631,7 @@ describe("cua host entry", () => {
       mode: "default",
       socketPath: null,
       helperBin: null,
+      supportsExistingProfileGrant: true,
     });
 
     const helperBin = "/usr/local/libexec/bb-cua-runtime";
@@ -647,6 +663,13 @@ describe("cua host entry", () => {
           helperRunning = false;
           return { code: 0, stdout: "", stderr: "" };
         }
+      }
+      if (command === "ps") {
+        return {
+          code: 0,
+          stdout: "1002 4444 /home/d/.local/bin/cua-driver serve --socket /run/user/1002/bb-cua/cua.sock\n",
+          stderr: "",
+        };
       }
       if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
       if (args.includes("status")) return { code: 0, stdout: "socket: /run/user/1002/bb-cua/cua.sock\npid: 4444\n", stderr: "" };
@@ -681,6 +704,12 @@ describe("cua host entry", () => {
       homeDir: "/home/d",
       exec,
       server,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: 4444,
+        startTimeTicks: "9001",
+        socketPath,
+      }),
     });
     const harness = experimental_createHostEntryHarness(entry);
 
@@ -716,5 +745,351 @@ describe("cua host entry", () => {
     // Dispose releases only the owned on-demand runtime
     await harness.experimental_dispose();
     expect(exec).toHaveBeenCalledWith(helperBin, expect.arrayContaining(["release"]), expect.any(Number));
+  });
+
+  it("strips existing-profile grant on isolated endpoints, rejects existing_profile attach, and blocks unexpected existing-profile daemons", async () => {
+    const helperBin = "/usr/local/libexec/bb-cua-runtime";
+    const sockPath = "/run/user/1002/bb-cua/cua.sock";
+    let daemonArgs = `serve --socket ${sockPath}`;
+    const server = fakeMcpServer([
+      { name: "list_apps", inputSchema: { type: "object", properties: {} } },
+      { name: "browser_prepare", inputSchema: { type: "object", properties: { session: { type: "string" }, strategy: { type: "object" } } } },
+    ]);
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin) {
+        if (args[0] === "status") return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath, pid: 4444, generation: "gen-1" }), stderr: "" };
+        if (args[0] === "release") return { code: 0, stdout: "", stderr: "" };
+      }
+      if (command === "ps") return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver ${daemonArgs}\n`, stderr: "" };
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: `socket: ${sockPath}\npid: 4444\n`, stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const { entry } = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec,
+      server,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: 4444,
+        startTimeTicks: "555",
+        socketPath,
+      }),
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    // Even if grants contains existing-profile, on-demand strips it cleanly for safe isolated work
+    await expect(
+      harness.experimental_call("callTool", {
+        name: "browser_prepare",
+        arguments: { strategy: { kind: "isolated_new" } },
+        session: "bb-owned",
+        grants: ["existing-profile"],
+      }),
+    ).resolves.toMatchObject({ isError: false });
+
+    // Direct existing_profile attach fails closed at host boundary
+    await expect(
+      harness.experimental_call("callTool", {
+        name: "browser_prepare",
+        arguments: { strategy: { kind: "existing_profile" } },
+        session: "bb-owned",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/existing_profile|isolated/i);
+
+    await harness.experimental_call("disconnect", null);
+
+    // Isolated endpoint daemon unexpectedly carrying --grant existing-profile fails closed
+    daemonArgs = `serve --socket ${sockPath} --grant existing-profile`;
+    await expect(
+      harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+    ).rejects.toThrow(/unexpectedly carries the existing-profile grant/i);
+    await harness.experimental_dispose();
+  });
+
+  it("serializes on-demand ensure/release, coalesces concurrent calls, handles delayed ensure/release & rotation/close/idle-active", async () => {
+    const helperBin = "/usr/local/libexec/bb-cua-runtime";
+    const sockPath = "/run/user/1002/bb-cua/cua.sock";
+    let helperRunning = false;
+    let currentGenNum = 0;
+    let activePid = 4400;
+    const timeline: string[] = [];
+    let releaseEnsureGate: (() => void) | null = null;
+    let releaseGate: (() => void) | null = null;
+    let nextSpawnFailsInit = false;
+    const spawnedChildren: Array<{ child: McpChild; closeUnexpectedly: () => void }> = [];
+
+    const makeDynamicChild = () => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const listeners = new Map<string, (...args: unknown[]) => void>();
+      const failInit = nextSpawnFailsInit;
+      nextSpawnFailsInit = false;
+      stdin.on("data", (chunk: Buffer) => {
+        for (const line of String(chunk).split("\n")) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+          if (msg.method === "initialize") {
+            if (failInit) {
+              listeners.get("exit")?.(1);
+              stdout.end();
+            } else {
+              stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18" } })}\n`);
+            }
+          } else if (msg.method === "tools/list") {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { tools: [{ name: "list_apps", inputSchema: { type: "object", properties: {} } }] },
+              })}\n`,
+            );
+          } else if (msg.method === "tools/call") {
+            const delayMs = typeof msg.params?.arguments?.delayMs === "number" ? msg.params.arguments.delayMs : 0;
+            setTimeout(() => {
+              stdout.write(
+                `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "ok" }], isError: false } })}\n`,
+              );
+            }, delayMs);
+          }
+        }
+      });
+      const child: McpChild = {
+        stdin,
+        stdout,
+        stderr: null,
+        kill: vi.fn(() => {
+          listeners.get("exit")?.(0);
+          return true;
+        }),
+        once(event, listener) {
+          listeners.set(event, listener);
+          return this;
+        },
+      };
+      const entry = {
+        child,
+        closeUnexpectedly: () => {
+          stdout.end();
+          listeners.get("exit")?.(1);
+        },
+      };
+      spawnedChildren.push(entry);
+      return child;
+    };
+
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin) {
+        if (args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify(
+              helperRunning
+                ? { active: true, socketPath: sockPath, pid: activePid, generation: `gen-${currentGenNum}` }
+                : { active: false },
+            ),
+            stderr: "",
+          };
+        }
+        if (args[0] === "ensure") {
+          timeline.push("ensure:start");
+          if (releaseEnsureGate !== null) {
+            await new Promise<void>((resolve) => {
+              const prev = releaseEnsureGate!;
+              releaseEnsureGate = () => {
+                prev();
+                resolve();
+              };
+            });
+          }
+          currentGenNum += 1;
+          activePid += 1;
+          helperRunning = true;
+          timeline.push(`ensure:done:gen-${currentGenNum}`);
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              socketPath: sockPath,
+              pid: activePid,
+              generation: `gen-${currentGenNum}`,
+              leaseId: args[args.indexOf("--lease") + 1],
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "release") {
+          const gen = args[args.indexOf("--generation") + 1];
+          timeline.push(`release:start:${gen}`);
+          if (releaseGate !== null) {
+            await new Promise<void>((resolve) => {
+              const prev = releaseGate!;
+              releaseGate = () => {
+                prev();
+                resolve();
+              };
+            });
+          }
+          if (gen === `gen-${currentGenNum}`) helperRunning = false;
+          timeline.push(`release:done:${gen}`);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+      }
+      if (command === "ps") {
+        return { code: 0, stdout: `1002 ${activePid} /home/d/.local/bin/cua-driver serve --socket ${sockPath}\n`, stderr: "" };
+      }
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: `socket: ${sockPath}\npid: ${activePid}\n`, stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+
+    const spawnMcp = vi.fn(() => makeDynamicChild());
+    const { entry } = deps({
+      platform: "linux",
+      uid: 1002,
+      idleDisconnectMs: 35,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec,
+      spawnMcp,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: activePid,
+        startTimeTicks: `ticks-${activePid}`,
+        socketPath,
+      }),
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    // 1. Delayed ensure + disconnect mid-flight cleans up immediately without orphan runtime
+    releaseEnsureGate = () => {
+      releaseEnsureGate = null;
+    };
+    const pendingDisconnected = harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    await flush();
+    const disconn = harness.experimental_call("disconnect", null);
+    releaseEnsureGate();
+    await expect(pendingDisconnected).rejects.toThrow(/disconnected/i);
+    await disconn;
+    expect(helperRunning).toBe(false);
+    expect(timeline.some((e) => e.startsWith("release:done:gen-1"))).toBe(true);
+    timeline.length = 0;
+
+    // 2. Concurrent calls coalesce cleanly to 1 ensure & 1 spawnMcp
+    const spawnBeforeConcurrent = spawnMcp.mock.calls.length;
+    await Promise.all([
+      harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+      harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+      harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+    ]);
+    expect(spawnMcp.mock.calls.length - spawnBeforeConcurrent).toBe(1);
+    expect(timeline.filter((e) => e.startsWith("ensure:start")).length).toBe(1);
+
+    // 3. Long-running active call (> idleDisconnectMs 35ms) is NOT interrupted; disconnects after idle post-completion
+    const slowRes = await harness.experimental_call("callTool", {
+      name: "list_apps",
+      arguments: { delayMs: 70 },
+      grants: [],
+    });
+    expect(slowRes.isError).toBe(false);
+    expect(helperRunning).toBe(true);
+    await new Promise((r) => setTimeout(r, 70));
+    expect(helperRunning).toBe(false);
+    timeline.length = 0;
+
+    // 4. Delayed release vs subsequent ensure: serialized so old release completes BEFORE next ensure and never kills gen-3
+    await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    releaseGate = () => {
+      releaseGate = null;
+    };
+    const slowReleaseCall = harness.experimental_call("disconnect", null);
+    await flush();
+    const nextEnsureCall = harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    await flush();
+    expect(timeline.filter((e) => e.startsWith("ensure:start")).length).toBe(1);
+    releaseGate!();
+    await slowReleaseCall;
+    await nextEnsureCall;
+    expect(helperRunning).toBe(true);
+    expect(timeline.indexOf(`release:done:gen-3`)).toBeLessThan(timeline.indexOf(`ensure:start`, 1));
+
+    // 5. Unexpected MCP child close triggers runtime release
+    spawnedChildren.at(-1)!.closeUnexpectedly();
+    await flush();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(helperRunning).toBe(false);
+
+    // 6. Failed mcp.initialize() after ensure immediately releases the orphaned lease
+    nextSpawnFailsInit = true;
+    await expect(
+      harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+    ).rejects.toThrow(/did not start/i);
+    expect(helperRunning).toBe(false);
+    await harness.experimental_dispose();
+  });
+
+  it("verifies socket owner UID/PID/reuse on no-grant on-demand and marks helper errors unavailable rather than standby", async () => {
+    const helperBin = "/usr/local/libexec/bb-cua-runtime";
+    const sockPath = "/run/user/1002/bb-cua/cua.sock";
+    let helperMode: "ok" | "error" | "badjson" | "missing_pid" = "error";
+    let provenance: SocketOwnerProvenance | null = { uid: 9999, pid: 4444, startTimeTicks: "11", socketPath: sockPath };
+    const server = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin && args[0] === "status") {
+        if (helperMode === "error") return { code: 1, stdout: "", stderr: "systemd socket missing" };
+        if (helperMode === "badjson") return { code: 0, stdout: "{bad", stderr: "" };
+        if (helperMode === "missing_pid") return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath }), stderr: "" };
+        return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath, pid: 4444, generation: "gen-1" }), stderr: "" };
+      }
+      if (command === helperBin && args[0] === "release") return { code: 0, stdout: "", stderr: "" };
+      if (command === "ps") return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver serve --socket ${sockPath}\n`, stderr: "" };
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: `socket: ${sockPath}\npid: 4444\n`, stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+
+    const { entry } = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec,
+      server,
+      inspectSocketOwner: async () => provenance,
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    // Helper errors/malformed JSON/incomplete active metadata become unavailable, never standby
+    for (const mode of ["error", "badjson", "missing_pid"] as const) {
+      helperMode = mode;
+      const st = await harness.experimental_call("status", { probeDaemon: true });
+      expect(st).toMatchObject({ daemonRunning: false, ready: false, health: { overall: "unavailable" } });
+    }
+
+    // With helper active and grants=[], foreign UID fails closed
+    helperMode = "ok";
+    await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/owned by uid 9999/i);
+
+    // Mismatched PID fails closed
+    provenance = { uid: 1002, pid: 7777, startTimeTicks: "11", socketPath: sockPath };
+    await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/owned by pid 7777/i);
+
+    // Missing kernel socket provenance fails closed
+    provenance = null;
+    await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/kernel socket ownership/i);
+
+    // Valid provenance connects; subsequent PID reuse (same gen/pid, changed startTimeTicks) fails closed
+    provenance = { uid: 1002, pid: 4444, startTimeTicks: "11", socketPath: sockPath };
+    await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    provenance = { uid: 1002, pid: 4444, startTimeTicks: "22", socketPath: sockPath };
+    await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/PID reuse/i);
+
+    await harness.experimental_dispose();
   });
 });

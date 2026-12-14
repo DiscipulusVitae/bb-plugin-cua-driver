@@ -13,6 +13,8 @@ export interface UpstreamToolPolicy {
   typed: boolean;
   /** Read-only / diagnostic or low-risk helper vs mutating/input. */
   capability?: "read" | "input" | "capture" | "browser" | "clipboard" | "session" | "privileged";
+  /** True when the tool mutates/inspects session, recording, or cursor state and requires a plugin-owned scoped session. */
+  requiresScopedSession?: boolean;
 }
 
 /**
@@ -65,28 +67,28 @@ export const UPSTREAM_TOOL_POLICY: Readonly<Record<string, UpstreamToolPolicy>> 
   clipboard_read: { group: "clipboard", typed: true, capability: "clipboard" },
   clipboard_write: { group: "clipboard", typed: true, capability: "clipboard" },
   // Session / cursor / recording / diagnostics (gated by passthroughTools; session plugin-owned)
-  start_session: { group: "meta", typed: false, capability: "session" },
-  end_session: { group: "meta", typed: false, capability: "session" },
-  get_session: { group: "meta", typed: false, capability: "session" },
-  list_sessions: { group: "meta", typed: false, capability: "read" },
-  get_agent_cursor_state: { group: "meta", typed: false, capability: "read" },
-  set_agent_cursor_enabled: { group: "meta", typed: false, capability: "session" },
-  set_agent_cursor_theme: { group: "meta", typed: false, capability: "session" },
-  set_agent_cursor_motion: { group: "meta", typed: false, capability: "session" },
-  set_agent_cursor_badge: { group: "meta", typed: false, capability: "session" },
-  start_recording: { group: "meta", typed: false, capability: "session" },
-  stop_recording: { group: "meta", typed: false, capability: "session" },
-  get_recording_state: { group: "meta", typed: false, capability: "read" },
-  get_config: { group: "meta", typed: false, capability: "read" },
+  start_session: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  end_session: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  get_session: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  get_agent_cursor_state: { group: "meta", typed: false, capability: "read", requiresScopedSession: true },
+  set_agent_cursor_enabled: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  set_agent_cursor_theme: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  set_agent_cursor_motion: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  set_agent_cursor_badge: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  start_recording: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  stop_recording: { group: "meta", typed: false, capability: "session", requiresScopedSession: true },
+  get_recording_state: { group: "meta", typed: false, capability: "read", requiresScopedSession: true },
   get_cursor_position: { group: "meta", typed: false, capability: "read" },
   get_guide: { group: "meta", typed: false, capability: "read" },
   health_report: { group: "meta", typed: false, capability: "read" },
   check_permissions: { group: "meta", typed: false, capability: "read" },
   check_for_update: { group: "meta", typed: false, capability: "read" },
-  // Denied privileged / unsafe / batch-bypass / deprecated tools (fail closed)
+  // Denied privileged / unsafe / batch-bypass / global-state tools (fail closed)
+  get_config: { group: "denied", typed: false, capability: "privileged" },
   install_extension: { group: "denied", typed: false, capability: "privileged" },
   install_ffmpeg: { group: "denied", typed: false, capability: "privileged" },
   kill_app: { group: "denied", typed: false, capability: "privileged" },
+  list_sessions: { group: "denied", typed: false, capability: "privileged" },
   parallel_mouse_drag: { group: "denied", typed: false, capability: "privileged" },
   replay_trajectory: { group: "denied", typed: false, capability: "privileged" },
   run_script: { group: "denied", typed: false, capability: "privileged" },
@@ -96,6 +98,18 @@ export const UPSTREAM_TOOL_POLICY: Readonly<Record<string, UpstreamToolPolicy>> 
 
 export function classifyUpstreamTool(upstream: string): UpstreamToolPolicy | null {
   return Object.prototype.hasOwnProperty.call(UPSTREAM_TOOL_POLICY, upstream) ? UPSTREAM_TOOL_POLICY[upstream]! : null;
+}
+
+export function schemaAcceptsSession(inputSchema: Record<string, unknown> | undefined): boolean {
+  if (inputSchema === undefined) return false;
+  const properties = inputSchema.properties;
+  return typeof properties === "object" && properties !== null && "session" in properties;
+}
+
+export function upstreamSchemaAcceptsSession(upstream: string): boolean {
+  return schemaAcceptsSession(
+    Object.prototype.hasOwnProperty.call(UPSTREAM_SCHEMAS, upstream) ? UPSTREAM_SCHEMAS[upstream] : undefined,
+  );
 }
 
 /**

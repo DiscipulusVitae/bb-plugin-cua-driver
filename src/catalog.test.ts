@@ -7,7 +7,9 @@ import {
   classifyUpstreamTool,
   overridableSchema,
   sanitizeProviderSchema,
+  schemaAcceptsSession,
   toolNamesForGroups,
+  upstreamSchemaAcceptsSession,
 } from "./catalog.js";
 import { UPSTREAM_DRIVER_VERSION, UPSTREAM_SCHEMAS } from "./upstream-schemas.generated.js";
 
@@ -81,6 +83,8 @@ describe("catalog", () => {
       "kill_app",
       "install_ffmpeg",
       "replay_trajectory",
+      "list_sessions",
+      "get_config",
     ]) {
       expect(classifyUpstreamTool(denied)?.group, denied).toBe("denied");
       expect(CATALOG_BY_NAME.has(`cua_${denied}`), denied).toBe(false);
@@ -249,5 +253,20 @@ describe("catalog", () => {
     expect(sanitized.required).toEqual(["expect"]);
     expect(sanitized.properties.expect.items.properties.element.properties.exists.enum).toBeUndefined();
     expect(sanitized.properties.expect.items.properties.element.properties.exists.type).toBe("boolean");
+  });
+
+  it("enforces requiresScopedSession against verified 0.73.7 schemas and denies global session/config introspection", () => {
+    expect(classifyUpstreamTool("list_sessions")?.group).toBe("denied");
+    expect(classifyUpstreamTool("get_config")?.group).toBe("denied");
+    expect(upstreamSchemaAcceptsSession("list_sessions")).toBe(false);
+    expect(upstreamSchemaAcceptsSession("unknown_tool")).toBe(false);
+    expect(schemaAcceptsSession(undefined)).toBe(false);
+    expect(schemaAcceptsSession({ type: "object", properties: { target: { type: "string" } } })).toBe(false);
+
+    for (const [name, policy] of Object.entries(UPSTREAM_TOOL_POLICY)) {
+      if (policy.requiresScopedSession) {
+        expect(upstreamSchemaAcceptsSession(name), `${name} must declare session in 0.73.7 schema`).toBe(true);
+      }
+    }
   });
 });

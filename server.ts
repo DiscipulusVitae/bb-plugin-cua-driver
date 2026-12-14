@@ -8,6 +8,7 @@ import {
   classifyUpstreamTool,
   overridableSchema,
   toolNamesForGroups,
+  upstreamSchemaAcceptsSession,
   type CatalogEntry,
   type ToolGroup,
 } from "./src/catalog.js";
@@ -350,8 +351,16 @@ export default async function plugin(bb: BbPluginApi) {
     { version: string | null; generation: string | null; schemas: Map<string, Record<string, unknown>> }
   >();
 
-  function grants(): DriverGrant[] {
-    return snapshot.signedInBrowserProfiles ? ["existing-profile"] : [];
+  function endpointSupportsExistingProfileGrant(status: DriverStatus | undefined): boolean {
+    const endpoint = status?.endpoint;
+    if (endpoint === null || endpoint === undefined) return true;
+    if (endpoint.supportsExistingProfileGrant !== undefined) return endpoint.supportsExistingProfileGrant;
+    return endpoint.mode === "default";
+  }
+
+  function grantsForHost(hostId: string): DriverGrant[] {
+    if (!snapshot.signedInBrowserProfiles) return [];
+    return endpointSupportsExistingProfileGrant(statusCache.get(hostId)) ? ["existing-profile"] : [];
   }
 
   /** A dropped connection ended every session it carried; mint new labels next time. */
@@ -376,7 +385,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function listHostTools(hostId: string, signal?: AbortSignal) {
-    const result = await host.call("listTools", { grants: grants() }, { hostId, ...(signal ? { signal } : {}) });
+    if (!statusCache.has(hostId)) {
+      await refreshStatus(hostId, true, signal).catch(() => null);
+    }
+    const result = await host.call("listTools", { grants: grantsForHost(hostId) }, { hostId, ...(signal ? { signal } : {}) });
     rememberSchemas(hostId, result.tools);
     return result;
   }
@@ -550,7 +562,7 @@ export default async function plugin(bb: BbPluginApi) {
   function checkUpstreamAuthorization(
     upstream: string,
     args: Record<string, unknown>,
-    options: { threadId?: string; viaPassthrough?: boolean },
+    options: { threadId?: string; viaPassthrough?: boolean; hostId?: string },
   ): string | null {
     const viaPassthrough = options.viaPassthrough ?? false;
     if (viaPassthrough && !snapshot.passthroughTools) {
@@ -578,6 +590,14 @@ export default async function plugin(bb: BbPluginApi) {
     if (!toolPolicy.typed && !snapshot.passthroughTools) {
       return `Upstream tool "${upstream}" requires Passthrough tools to be enabled.`;
     }
+    if (toolPolicy.requiresScopedSession) {
+      if (options.threadId === undefined) {
+        return `Upstream tool "${upstream}" requires a scoped thread session and cannot run unscoped.`;
+      }
+      if (!upstreamSchemaAcceptsSession(upstream)) {
+        return `Upstream tool "${upstream}" does not declare a scoped session parameter in its schema.`;
+      }
+    }
     if (toolPolicy.group === "browser" && !snapshot.browserTools) {
       return "Browser tools are disabled in Computer Use settings.";
     }
@@ -591,8 +611,13 @@ export default async function plugin(bb: BbPluginApi) {
         return `Signed-in browser profiles were turned off, revoking this session's prepared browser target. Turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) or retry in a fresh isolated browser session.`;
       }
     }
-    if (!snapshot.signedInBrowserProfiles && requestsExistingProfile(upstream, args)) {
-      return `Attaching to a signed-in browser profile is turned off. Ask the user to turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) if they want this, or work in a separate browser.`;
+    if (requestsExistingProfile(upstream, args)) {
+      if (options.hostId !== undefined && !endpointSupportsExistingProfileGrant(statusCache.get(options.hostId))) {
+        return "Attaching to a signed-in browser profile (existing_profile) is not allowed on isolated/on-demand Cua Driver endpoints; use isolated_new instead.";
+      }
+      if (!snapshot.signedInBrowserProfiles) {
+        return `Attaching to a signed-in browser profile is turned off. Ask the user to turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) if they want this, or work in a separate browser.`;
+      }
     }
     return null;
   }
@@ -607,13 +632,13 @@ export default async function plugin(bb: BbPluginApi) {
     const sendAuthorized = (label: string | undefined): Promise<ToolCallResult> => {
       // Re-verify authorization immediately prior to host dispatch so concurrent
       // settings/policy revocations during async status probes cannot race past.
-      const revoked = checkUpstreamAuthorization(name, cleanArgs, options);
+      const revoked = checkUpstreamAuthorization(name, cleanArgs, { ...options, hostId });
       if (revoked !== null) return Promise.resolve(failure(revoked));
-      const activeGrants = grants();
+      const activeGrants = grantsForHost(hostId);
       if (requestsExistingProfile(name, cleanArgs) && !activeGrants.includes("existing-profile")) {
         return Promise.resolve(
           failure(
-            `Attaching to a signed-in browser profile is turned off. Ask the user to turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) if they want this, or work in a separate browser.`,
+            `Attaching to a signed-in browser profile is turned off or disallowed on this endpoint. Work in a separate browser (isolated_new), or check [Computer Use settings](${SETTINGS_PATH}).`,
           ),
         );
       }
@@ -625,7 +650,7 @@ export default async function plugin(bb: BbPluginApi) {
     };
     if (options.threadId === undefined) return sendAuthorized(undefined);
     const currentSession = sessionFor(options.threadId, hostId);
-    if (requestsExistingProfile(name, cleanArgs) && snapshot.signedInBrowserProfiles) {
+    if (requestsExistingProfile(name, cleanArgs) && endpointSupportsExistingProfileGrant(statusCache.get(hostId)) && snapshot.signedInBrowserProfiles) {
       currentSession.usedExistingProfile = true;
     }
     const result = await sendAuthorized(currentSession.label);
@@ -633,10 +658,10 @@ export default async function plugin(bb: BbPluginApi) {
     // The driver ended this thread's session (for example after an idle
     // disconnect); a fresh label starts a new one. Retry exactly once after re-checking policy.
     activeSessions.delete(options.threadId);
-    const retryDenied = checkUpstreamAuthorization(name, cleanArgs, options);
+    const retryDenied = checkUpstreamAuthorization(name, cleanArgs, { ...options, hostId });
     if (retryDenied !== null) return failure(retryDenied);
     const freshSession = sessionFor(options.threadId, hostId);
-    if (requestsExistingProfile(name, cleanArgs) && snapshot.signedInBrowserProfiles) {
+    if (requestsExistingProfile(name, cleanArgs) && endpointSupportsExistingProfileGrant(statusCache.get(hostId)) && snapshot.signedInBrowserProfiles) {
       freshSession.usedExistingProfile = true;
     }
     return sendAuthorized(freshSession.label);
@@ -678,6 +703,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (denied !== null) return failure(denied);
 
     const status = await statusForTool(hostId, options.signal);
+    const endpointDenied = checkUpstreamAuthorization(name, cleanArgs, { ...options, hostId });
+    if (endpointDenied !== null) return failure(endpointDenied);
     const guidance = setupGuidance(status, hostId, name);
     if (guidance !== null) return failure(guidance);
 
@@ -973,8 +1000,16 @@ export default async function plugin(bb: BbPluginApi) {
       );
       const [command, ...rest] = args;
       async function targetHost(): Promise<string> {
+        if (ctx.threadId !== undefined) {
+          const threadHostId = await resolveHostId(ctx.threadId);
+          if (explicitHost !== undefined && explicitHost !== threadHostId) {
+            throw new Error(
+              `Thread context cannot target host ${explicitHost} via --host; threads may only access their own environment host (${threadHostId}).`,
+            );
+          }
+          return threadHostId;
+        }
         if (explicitHost !== undefined) return explicitHost;
-        if (ctx.threadId !== undefined) return resolveHostId(ctx.threadId);
         return primaryHostId();
       }
       try {
@@ -1007,10 +1042,17 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 0, stdout: `mode: ${mode}` };
         }
         if (command === "tools") {
-          const { tools } = await listHostTools(await targetHost());
+          const hostId = await targetHost();
+          if (ctx.threadId !== undefined) {
+            await ensureThreadProvider(ctx.threadId);
+            const blocked = checkUpstreamAuthorization("health_report", {}, { threadId: ctx.threadId, viaPassthrough: true, hostId });
+            if (blocked !== null) return { exitCode: 1, stderr: blocked };
+          }
+          const { tools } = await listHostTools(hostId);
+          const visible = ctx.threadId !== undefined ? filterAllowedDescribeTools(tools, ctx.threadId) : tools;
           return {
             exitCode: 0,
-            stdout: json ? JSON.stringify(tools) : tools.map((tool) => `${tool.name}: ${tool.description.split("\n")[0] ?? ""}`).join("\n"),
+            stdout: json ? JSON.stringify(visible) : visible.map((tool) => `${tool.name}: ${tool.description.split("\n")[0] ?? ""}`).join("\n"),
           };
         }
         if (command === "call") {
@@ -1098,7 +1140,7 @@ export default async function plugin(bb: BbPluginApi) {
     void host
       .call(
         "callTool",
-        { name: "end_session", arguments: {}, session: active.label, grants: grants() },
+        { name: "end_session", arguments: {}, session: active.label, grants: grantsForHost(active.hostId) },
         { hostId: active.hostId },
       )
       .catch((error: unknown) => bb.log.debug(`end_session for ${threadId} failed: ${errorMessage(error)}`));
