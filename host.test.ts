@@ -9,6 +9,7 @@ import {
   parseHealthReport,
   parsePermissions,
   parseUpdateCheck,
+  parseWindowsDaemonGrants,
   resolveHostEndpoint,
   type ExecResult,
 } from "./host.js";
@@ -36,7 +37,7 @@ function fakeMcpServer(tools: Array<{ name: string; inputSchema: Record<string, 
             id: message.id,
             result: {
               content: [{ type: "text", text: `ran ${params.name}` }, { type: "image", data: "QUJD", mimeType: "image/png" }],
-              isError: params.name === "fail",
+              isError: params.name === "fail" || params.arguments?.triggerError === true,
               structuredContent: { echo: params.arguments },
             },
           })}\n`,
@@ -63,16 +64,20 @@ function fakeMcpServer(tools: Array<{ name: string; inputSchema: Record<string, 
 function deps(overrides: Partial<Parameters<typeof createCuaHostEntry>[0]> & { installed?: boolean; server?: ReturnType<typeof fakeMcpServer> }) {
   const installed = overrides.installed ?? true;
   const daemonCommand = { current: "/Applications/CuaDriver.app/Contents/MacOS/cua-driver serve" };
+  const daemonPid = { current: 999 };
   const server = overrides.server ?? fakeMcpServer([]);
   const exec = vi.fn(async (_command: string, args: readonly string[]): Promise<ExecResult> => {
-    if (_command === "ps") return { code: 0, stdout: `/usr/sbin/cfprefsd agent\n${daemonCommand.current}\n`, stderr: "" };
+    if (_command === "ps") {
+      return { code: 0, stdout: `0 1 /usr/sbin/cfprefsd agent\n501 ${daemonPid.current} ${daemonCommand.current}\n`, stderr: "" };
+    }
     if (_command === "open") {
+      daemonPid.current = 1000;
       daemonCommand.current = `/Applications/CuaDriver.app/Contents/MacOS/cua-driver ${args.slice(args.indexOf("--args") + 1).join(" ")}`;
       return { code: 0, stdout: "", stderr: "" };
     }
     if (args[0] === "stop") return { code: 0, stdout: "", stderr: "" };
     if (args[0] === "--version") return { code: 0, stdout: "cua-driver 0.23.2\n", stderr: "" };
-    if (args[0] === "status") return { code: 0, stdout: "running", stderr: "" };
+    if (args[0] === "status") return { code: 0, stdout: `Cua Driver daemon is running\n  pid: ${daemonPid.current}\n`, stderr: "" };
     if (args[0] === "check-update") {
       return {
         code: 0,
@@ -92,6 +97,7 @@ function deps(overrides: Partial<Parameters<typeof createCuaHostEntry>[0]> & { i
   return {
     entry: createCuaHostEntry({
       platform: "darwin",
+      uid: 501,
       env: { PATH: "/usr/bin", HOME: "/Users/test" },
       homeDir: "/Users/test",
       now: () => 1_000,
@@ -205,15 +211,41 @@ describe("parsePermissions / mapContent", () => {
     ].join("\n");
     // Scoped to default endpoint for uid 1002 -> rejects foreign uid 1000 and custom-socket daemon 333
     expect(parseDaemonGrants(multiDaemonPs, { uid: 1002, socketPath: null })).toEqual([]);
-    // Scoped to custom socket for uid 1002 -> returns only that socket daemon's grants
+    // Scoped to custom socket for uid 1002 -> requires BOTH matching socket AND pid (rejects mismatched socket even if pid matches)
     expect(parseDaemonGrants(multiDaemonPs, { uid: 1002, socketPath: "/tmp/isolated.sock", pid: 333 })).toEqual([
       "existing-profile",
     ]);
+    expect(parseDaemonGrants(multiDaemonPs, { uid: 1002, socketPath: "/tmp/other.sock", pid: 333 })).toBeNull();
+    // strictIdentity rejects rows missing UID/PID columns
+    expect(
+      parseDaemonGrants("/Applications/CuaDriver.app/Contents/MacOS/cua-driver serve --grant existing-profile\n", {
+        uid: 1002,
+        socketPath: null,
+        strictIdentity: true,
+      }),
+    ).toBeNull();
     // Foreign UID only -> fails closed (null)
     expect(parseDaemonGrants("1000 111 cua-driver serve --grant existing-profile\n", { uid: 1002, socketPath: null })).toBeNull();
     // Ambiguous multiple daemons matching default socket without PID -> fails closed (null)
     expect(
       parseDaemonGrants("1002 10 cua-driver serve --grant existing-profile\n1002 11 cua-driver serve\n", { uid: 1002, socketPath: null }),
+    ).toBeNull();
+
+    // Windows Get-CimInstance grant parsing
+    expect(
+      parseWindowsDaemonGrants(
+        JSON.stringify([
+          { ProcessId: 100, CommandLine: "C:\\Program Files\\cua-driver.exe serve --socket \\\\.\\pipe\\other --grant existing-profile" },
+          { ProcessId: 200, CommandLine: "C:\\Program Files\\cua-driver.exe serve --grant existing-profile" },
+        ]),
+        { socketPath: null, pid: 200 },
+      ),
+    ).toEqual(["existing-profile"]);
+    expect(
+      parseWindowsDaemonGrants(
+        JSON.stringify({ ProcessId: 100, CommandLine: "C:\\Program Files\\cua-driver.exe serve --socket \\\\.\\pipe\\other --grant existing-profile" }),
+        { socketPath: null, pid: 100 },
+      ),
     ).toBeNull();
   });
 
@@ -294,7 +326,7 @@ describe("cua host entry", () => {
     expect(first.content[1]).toEqual({ type: "image", data: "QUJD", mimeType: "image/png" });
     expect(first.isError).toBe(false);
     await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, session: "bb-thr_1", grants: [] });
-    const failed = await harness.experimental_call("callTool", { name: "fail", arguments: {}, grants: [] });
+    const failed = await harness.experimental_call("callTool", { name: "scroll", arguments: { triggerError: true }, grants: [] });
     expect(failed.isError).toBe(true);
 
     expect(spawnMcp).toHaveBeenCalledTimes(1);
@@ -302,7 +334,7 @@ describe("cua host entry", () => {
     expect(server.calls).toEqual([
       { name: "click", arguments: { pid: 1, session: "bb-thr_1" } },
       { name: "list_apps", arguments: {} },
-      { name: "fail", arguments: {} },
+      { name: "scroll", arguments: { triggerError: true } },
     ]);
     expect(harness.experimental_getRetainedWorkerLeaseCount()).toBe(1);
 
@@ -446,7 +478,10 @@ describe("cua host entry", () => {
     });
     expect(server.calls.at(-1)).toEqual({ name: "list_apps", arguments: {} });
 
-    // Blocks privileged tools at host boundary
+    // Blocks unknown and privileged tools at host boundary
+    await expect(
+      harness.experimental_call("callTool", { name: "unknown_host_tool", arguments: {}, grants: [] }),
+    ).rejects.toThrow(/security policy/i);
     await expect(
       harness.experimental_call("callTool", { name: "install_extension", arguments: { name: "perception" }, grants: [] }),
     ).rejects.toThrow(/security policy/i);
@@ -458,6 +493,60 @@ describe("cua host entry", () => {
     await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: ["existing-profile"] });
     await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
     expect(spawnMcp).toHaveBeenCalledTimes(3);
+    await harness.experimental_dispose();
+  });
+
+  it("rejects invalid explicit endpoint paths instead of falling back to default and avoids starting idle on-demand on end_session", async () => {
+    expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_SOCKET: "relative/cua.sock" } })).toThrow(/BB_CUA_SOCKET/);
+    expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_RUNTIME_HELPER: "bin/helper" } })).toThrow(/BB_CUA_RUNTIME_HELPER/);
+
+    const helperBin = "/usr/local/libexec/bb-cua-runtime";
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin && args[0] === "status") {
+        return { code: 0, stdout: JSON.stringify({ active: false }), stderr: "" };
+      }
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const { entry } = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec,
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+    const endRes = await harness.experimental_call("callTool", { name: "end_session", arguments: {}, grants: [] });
+    expect(endRes.isError).toBe(false);
+    expect(exec).not.toHaveBeenCalledWith(helperBin, expect.arrayContaining(["ensure"]), expect.any(Number));
+    await harness.experimental_dispose();
+  });
+
+  it("handles failed Linux health_report fail-closed and cancels stale initialize if disconnected mid-flight", async () => {
+    const server = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
+    const exec = vi.fn(async (_cmd: string, args: readonly string[]): Promise<ExecResult> => {
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: "pid: 555\n", stderr: "" };
+      if (args.includes("health_report")) return { code: 1, stdout: "", stderr: "error" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const { entry } = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d" },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec,
+      server,
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+    const failedHealthStatus = await harness.experimental_call("status", { probeDaemon: true });
+    expect(failedHealthStatus).toMatchObject({
+      daemonRunning: true,
+      ready: false,
+      health: { overall: "unknown" },
+    });
     await harness.experimental_dispose();
   });
 

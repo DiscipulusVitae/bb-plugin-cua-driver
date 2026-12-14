@@ -469,12 +469,20 @@ function setupChecks(host: Host): SetupCheck[] {
               : "Checked automatically when a tool runs",
       state: driver.connected || driver.daemonRunning === true ? "complete" : "automatic",
     });
-    if (driver.platform === "linux" && !isOnDemandStandby && (driver.ready === false || driver.health?.overall === "degraded")) {
-      checks.push({
-        label: "Runtime readiness",
-        detail: driver.health?.summary ?? "Runtime health checks reported degraded readiness.",
-        state: "required",
-      });
+    if (driver.platform === "linux" && !isOnDemandStandby) {
+      if (driver.ready === false || driver.health?.overall === "degraded") {
+        checks.push({
+          label: "Runtime readiness",
+          detail: driver.health?.summary ?? "Runtime health checks reported degraded readiness.",
+          state: "required",
+        });
+      } else if (driver.ready !== true) {
+        checks.push({
+          label: "Runtime readiness",
+          detail: driver.health?.summary ?? "Run Check setup to verify runtime health.",
+          state: "waiting",
+        });
+      }
     }
   }
   if (driver?.platform === "darwin" && driver.installed) {

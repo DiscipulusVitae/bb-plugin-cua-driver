@@ -400,10 +400,12 @@ export default async function plugin(bb: BbPluginApi) {
       endSessionsMatching((_tid, s) => s.usedExistingProfile, true);
     }
     if (prev.browserTools && !next.browserTools) {
-      endSessionsMatching(() => true);
+      const disconnectNeeded = [...activeSessions.values()].some((s) => s.usedExistingProfile);
+      endSessionsMatching(() => true, disconnectNeeded);
     }
     if (prev.mode !== "off" && next.mode === "off") {
-      endSessionsMatching(() => true);
+      const disconnectNeeded = [...activeSessions.values()].some((s) => s.usedExistingProfile);
+      endSessionsMatching(() => true, disconnectNeeded);
     }
   }
 
@@ -481,10 +483,7 @@ export default async function plugin(bb: BbPluginApi) {
     const status = await host.call("status", { probeDaemon }, { hostId, ...(signal ? { signal } : {}) });
     const prevGen = previous?.endpoint?.generation ?? null;
     const nextGen = status.endpoint?.generation ?? null;
-    if (
-      previous !== undefined &&
-      (previous.version !== status.version || (nextGen !== null && prevGen !== null && prevGen !== nextGen))
-    ) {
+    if (previous !== undefined && (previous.version !== status.version || prevGen !== nextGen)) {
       liveSchemas.delete(hostId);
       forgetHostSessions(hostId);
     }
@@ -497,14 +496,22 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function resolveHostId(threadId: string): Promise<string> {
     const cached = hostByThread.get(threadId);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && providerByThread.has(threadId)) return cached;
     const thread = await bb.sdk.threads.get({ threadId });
+    if (typeof thread.providerId === "string" && thread.providerId.length > 0 && !providerByThread.has(threadId)) {
+      providerByThread.set(threadId, thread.providerId);
+      if (providerByThread.size > 4096) {
+        const oldest = providerByThread.keys().next().value;
+        if (oldest !== undefined) providerByThread.delete(oldest);
+      }
+    }
+    if (cached !== undefined) return cached;
     if (thread.environmentId === null) {
       throw new Error("This thread has no environment, so there is no machine to drive.");
     }
     const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId });
     hostByThread.set(threadId, environment.hostId);
-    if (hostByThread.size > 512) {
+    if (hostByThread.size > 4096) {
       const oldest = hostByThread.keys().next().value;
       if (oldest !== undefined) hostByThread.delete(oldest);
     }
@@ -579,30 +586,45 @@ export default async function plugin(bb: BbPluginApi) {
     hostId: string,
     name: string,
     args: Record<string, unknown>,
-    options: { threadId?: string; signal?: AbortSignal },
+    options: { threadId?: string; signal?: AbortSignal; viaPassthrough?: boolean },
   ): Promise<ToolCallResult> {
     const cleanArgs = stripManagedArguments(args);
-    const send = (label: string | undefined) =>
-      host.call(
+    const sendAuthorized = (label: string | undefined): Promise<ToolCallResult> => {
+      // Re-verify authorization immediately prior to host dispatch so concurrent
+      // settings/policy revocations during async status probes cannot race past.
+      const revoked = checkUpstreamAuthorization(name, cleanArgs, options);
+      if (revoked !== null) return Promise.resolve(failure(revoked));
+      const activeGrants = grants();
+      if (requestsExistingProfile(name, cleanArgs) && !activeGrants.includes("existing-profile")) {
+        return Promise.resolve(
+          failure(
+            `Attaching to a signed-in browser profile is turned off. Ask the user to turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) if they want this, or work in a separate browser.`,
+          ),
+        );
+      }
+      return host.call(
         "callTool",
-        { name, arguments: cleanArgs, grants: grants(), ...(label === undefined ? {} : { session: label }) },
+        { name, arguments: cleanArgs, grants: activeGrants, ...(label === undefined ? {} : { session: label }) },
         { hostId, ...(options.signal ? { signal: options.signal } : {}) },
       );
-    if (options.threadId === undefined) return send(undefined);
+    };
+    if (options.threadId === undefined) return sendAuthorized(undefined);
     const currentSession = sessionFor(options.threadId, hostId);
     if (requestsExistingProfile(name, cleanArgs) && snapshot.signedInBrowserProfiles) {
       currentSession.usedExistingProfile = true;
     }
-    const result = await send(currentSession.label);
+    const result = await sendAuthorized(currentSession.label);
     if (!isEndedSessionFailure(result)) return result;
     // The driver ended this thread's session (for example after an idle
-    // disconnect); a fresh label starts a new one. Retry exactly once.
+    // disconnect); a fresh label starts a new one. Retry exactly once after re-checking policy.
     activeSessions.delete(options.threadId);
+    const retryDenied = checkUpstreamAuthorization(name, cleanArgs, options);
+    if (retryDenied !== null) return failure(retryDenied);
     const freshSession = sessionFor(options.threadId, hostId);
     if (requestsExistingProfile(name, cleanArgs) && snapshot.signedInBrowserProfiles) {
       freshSession.usedExistingProfile = true;
     }
-    return send(freshSession.label);
+    return sendAuthorized(freshSession.label);
   }
 
   function failure(text: string): ToolCallResult {
@@ -762,14 +784,14 @@ export default async function plugin(bb: BbPluginApi) {
     const generation = status?.endpoint?.generation ?? null;
     const live = liveSchemas.get(hostId);
     if (live?.version !== version) return name;
-    if (generation !== null && live.generation !== generation) return name;
+    if (live.generation !== generation) return name;
     const schema = live.schemas.get(entry.upstream);
     return schema === undefined ? name : { name, parameters: schema };
   }
 
   bb.agents.configure((context) => {
     providerByThread.set(context.thread.id, context.provider.id);
-    if (providerByThread.size > 512) {
+    if (providerByThread.size > 4096) {
       const oldest = providerByThread.keys().next().value;
       if (oldest !== undefined) providerByThread.delete(oldest);
     }
@@ -819,10 +841,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   function revokeDisabledProviders(): void {
     const current = policy();
-    endSessionsMatching((threadId) => {
-      const providerId = providerByThread.get(threadId);
-      return providerId !== undefined && resolveProviderDecision(current, providerId) !== "cua";
-    });
+    endSessionsMatching(
+      (threadId) => {
+        const providerId = providerByThread.get(threadId);
+        return providerId !== undefined && resolveProviderDecision(current, providerId) !== "cua";
+      },
+      true,
+    );
   }
 
   async function saveOverride(providerId: string, override: ProviderOverride): Promise<void> {

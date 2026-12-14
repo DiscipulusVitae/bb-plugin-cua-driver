@@ -91,8 +91,16 @@ export function resolveHostEndpoint(
   deps: Pick<HostDependencies, "platform" | "env">,
 ): ResolvedHostEndpoint {
   const modeRaw = deps.env.BB_CUA_ENDPOINT_MODE?.trim();
-  const socketPath = safeAbsoluteEndpointPath(deps.env.BB_CUA_SOCKET, deps.platform);
-  const helperBin = safeAbsoluteEndpointPath(deps.env.BB_CUA_RUNTIME_HELPER, deps.platform);
+  const rawSocket = deps.env.BB_CUA_SOCKET;
+  const rawHelper = deps.env.BB_CUA_RUNTIME_HELPER;
+  const socketPath = safeAbsoluteEndpointPath(rawSocket, deps.platform);
+  const helperBin = safeAbsoluteEndpointPath(rawHelper, deps.platform);
+  if (rawSocket !== undefined && rawSocket.trim().length > 0 && socketPath === null) {
+    throw new Error("BB_CUA_SOCKET must be an absolute socket or named-pipe path without control characters.");
+  }
+  if (rawHelper !== undefined && rawHelper.trim().length > 0 && helperBin === null) {
+    throw new Error("BB_CUA_RUNTIME_HELPER must be an absolute executable path without control characters.");
+  }
   if (modeRaw === "on-demand") {
     if (helperBin === null) {
       throw new Error("BB_CUA_ENDPOINT_MODE=on-demand requires BB_CUA_RUNTIME_HELPER to be an absolute path.");
@@ -208,6 +216,7 @@ export interface DaemonGrantsFilter {
   readonly socketPath?: string | null;
   readonly uid?: number | null;
   readonly pid?: number | null;
+  readonly strictIdentity?: boolean;
 }
 
 function parseProcessRows(psOutput: string): DaemonProcessEntry[] {
@@ -231,25 +240,58 @@ function parseProcessRows(psOutput: string): DaemonProcessEntry[] {
   return rows;
 }
 
+export function parseWindowsDaemonGrants(stdout: string, filter?: DaemonGrantsFilter): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    const matching: Array<{ pid: number; command: string }> = [];
+    for (const item of entries) {
+      if (typeof item !== "object" || item === null) continue;
+      const record = item as Record<string, unknown>;
+      const pid = typeof record.ProcessId === "number" ? record.ProcessId : null;
+      const command = typeof record.CommandLine === "string" ? record.CommandLine : "";
+      if (!/cua-driver(?:\.exe)?\s+serve(?:\s|$)/i.test(command)) continue;
+      if (filter?.pid != null && pid !== filter.pid) continue;
+      const sockMatch = /--socket(?:=|\s+)(\S+)/.exec(command);
+      const sockArg = sockMatch?.[1] ?? null;
+      if (filter?.socketPath !== undefined) {
+        if (filter.socketPath !== null && sockArg !== filter.socketPath) continue;
+        if (filter.socketPath === null && sockArg !== null) continue;
+      }
+      if (pid !== null) matching.push({ pid, command });
+    }
+    if (matching.length !== 1) return null;
+    return [...matching[0]!.command.matchAll(/--grant(?:=|\s+)(\S+)/g)].map((m) => m[1] ?? "").filter(Boolean).sort();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Grants a running `cua-driver serve` daemon was started with, scoped by exact
- * UID, PID, and endpoint socket when available; fails closed (null) on missing,
- * foreign-UID, socket-mismatched, or ambiguous multiple daemons.
+ * UID, PID, and endpoint socket; fails closed (null) on missing, foreign-UID,
+ * socket-mismatched, missing identity columns (strictIdentity), or ambiguous daemons.
  */
 export function parseDaemonGrants(psOutput: string, filter?: DaemonGrantsFilter): string[] | null {
   let rows = parseProcessRows(psOutput);
   if (rows.length === 0) return null;
+  if (filter?.strictIdentity) {
+    if (filter.uid === undefined || filter.uid === null) return null;
+    if (rows.some((row) => row.uid === null || row.pid === null)) return null;
+  }
   if (filter?.uid !== undefined && filter.uid !== null) {
     const hasUidColumn = rows.some((row) => row.uid !== null);
     if (hasUidColumn) rows = rows.filter((row) => row.uid === filter.uid);
+    else if (filter.strictIdentity) return null;
   }
   if (filter?.pid !== undefined && filter.pid !== null) {
     const hasPidColumn = rows.some((row) => row.pid !== null);
     if (hasPidColumn) rows = rows.filter((row) => row.pid === filter.pid);
+    else if (filter.strictIdentity) return null;
   }
   if (filter?.socketPath !== undefined) {
     if (filter.socketPath !== null) {
-      rows = rows.filter((row) => row.socketArg === filter.socketPath || (filter.pid != null && row.pid === filter.pid));
+      rows = rows.filter((row) => row.socketArg === filter.socketPath);
     } else {
       rows = rows.filter((row) => row.socketArg === null);
     }
@@ -345,6 +387,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
   let connectedArgs: string | null = null;
   let connectedSocketPath: string | null = null;
   let connectedGeneration: string | null = null;
+  let connectEpoch = 0;
   let ownedRuntimeActive = false;
   let tools: CatalogTool[] = [];
   let lease: ExperimentalHostWorkerLease | null = null;
@@ -464,6 +507,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
   }
 
   function disconnect(reason: string): boolean {
+    connectEpoch += 1;
     clearIdleTimer();
     const active = client;
     client = null;
@@ -484,9 +528,33 @@ export function createCuaHostEntry(deps: HostDependencies) {
     return true;
   }
 
+  async function readDaemonGrants(
+    socketPath: string | null,
+    uid: number | null,
+    pid: number | null,
+  ): Promise<string[] | null> {
+    if (deps.platform === "win32") {
+      const listing = await deps
+        .exec(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"name = 'cua-driver.exe'\" | Select-Object ProcessId, CommandLine | ConvertTo-Json",
+          ],
+          PROBE_TIMEOUT_MS,
+        )
+        .catch((): ExecResult => ({ code: null, stdout: "", stderr: "" }));
+      return listing.code === 0 ? parseWindowsDaemonGrants(listing.stdout, { socketPath, pid }) : null;
+    }
+    const listing = await deps.exec("ps", ["-axo", "uid=,pid=,command="], PROBE_TIMEOUT_MS);
+    return listing.code === 0 ? parseDaemonGrants(listing.stdout, { socketPath, uid, pid, strictIdentity: true }) : null;
+  }
+
   /**
    * Makes sure the exact target daemon carries every requested grant, scoped by
-   * UID, PID, and socket path. Fails closed on foreign or ambiguous daemons.
+   * UID, PID, and socket path. Fails closed on foreign, unverified, or ambiguous daemons.
    */
   async function ensureDaemonGrants(
     binary: string,
@@ -507,12 +575,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
     }
     if (grants.length === 0) return pid;
 
-    const psArgs = deps.platform === "win32" ? ["-axo", "command="] : ["-axo", "uid=,pid=,command="];
-    let listing = await deps.exec("ps", psArgs, PROBE_TIMEOUT_MS);
-    if (listing.code !== 0 && deps.platform !== "win32") {
-      listing = await deps.exec("ps", ["-axo", "command="], PROBE_TIMEOUT_MS);
-    }
-    const current = listing.code === 0 ? parseDaemonGrants(listing.stdout, { socketPath, uid, pid }) : null;
+    const current = await readDaemonGrants(socketPath, uid, pid);
     if (current !== null && grants.every((grant) => current.includes(grant))) return pid;
 
     const flags = [...new Set([...(current ?? []), ...grants])].sort().flatMap((grant) => ["--grant", grant]);
@@ -528,10 +591,16 @@ export function createCuaHostEntry(deps: HostDependencies) {
     const deadline = deps.now() + DAEMON_START_TIMEOUT_MS;
     while (deps.now() < deadline) {
       const status = await deps.exec(binary, [...socketArgs, "status"], PROBE_TIMEOUT_MS);
-      if (status.code === 0) return parseDaemonStatusMetadata(status.stdout).pid ?? pid;
+      if (status.code === 0) {
+        const restartedPid = parseDaemonStatusMetadata(status.stdout).pid ?? pid;
+        const verified = await readDaemonGrants(socketPath, uid, restartedPid);
+        if (verified !== null && grants.every((grant) => verified.includes(grant))) {
+          return restartedPid;
+        }
+      }
       await deps.sleep(250);
     }
-    throw new Error(`The Cua Driver service did not come back after restarting it with ${flags.join(" ")}.`);
+    throw new Error(`The Cua Driver service did not come back with verified grants (${flags.join(" ")}).`);
   }
 
   async function connect(
@@ -539,96 +608,109 @@ export function createCuaHostEntry(deps: HostDependencies) {
     grants: readonly DriverGrant[],
     options: { allowOnDemandStart: boolean },
   ): Promise<McpStdioClient> {
-    const endpoint = safeEndpoint();
     const wanted = [...grants].sort().join(",");
-    let targetSocket = endpoint.socketPath;
-    let helperGeneration: string | null = null;
-    let helperPid: number | null = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const endpoint = safeEndpoint();
+      let targetSocket = endpoint.socketPath;
+      let helperGeneration: string | null = null;
+      let helperPid: number | null = null;
 
-    if (endpoint.mode === "on-demand") {
-      const currentHelper = await inspectHelperStatus(endpoint);
-      if (currentHelper.active && currentHelper.socketPath !== null) {
-        targetSocket = currentHelper.socketPath;
-        helperGeneration = currentHelper.generation;
-        helperPid = currentHelper.pid;
-      } else if (options.allowOnDemandStart) {
-        const started = await ensureOnDemandRuntime(endpoint);
-        targetSocket = started.socketPath;
-        helperGeneration = started.generation;
-        helperPid = started.pid;
-      } else {
-        throw new Error("On-demand CUA runtime is currently idle; it will start on the first CUA tool action.");
-      }
-    }
-
-    const binary = await resolveBinary();
-    if (binary === null) {
-      throw new Error(
-        "cua-driver is not installed on this machine. Install it from https://cua.ai/docs/how-to-guides/driver/install and run `cua-driver doctor`.",
-      );
-    }
-
-    const daemonPid = await ensureDaemonGrants(binary, grants, targetSocket, helperPid);
-    const targetGeneration = computeGeneration(targetSocket, daemonPid, helperGeneration);
-
-    if (connecting !== null) {
-      await connecting.catch(() => undefined);
-    }
-    if (
-      client !== null &&
-      !client.isClosed &&
-      (connectedArgs !== wanted || connectedSocketPath !== targetSocket || connectedGeneration !== targetGeneration)
-    ) {
-      disconnect("driver endpoint, grants, or generation changed");
-    }
-    if (client !== null && !client.isClosed) {
-      armIdleTimer();
-      return client;
-    }
-    connecting = (async () => {
-      const mcpArgs = targetSocket !== null ? ["mcp", "--socket", targetSocket] : ["mcp"];
-      const child = deps.spawnMcp(binary, mcpArgs);
-      const next = new McpStdioClient(child);
-      next.onClose((reason) => {
-        if (client === next) {
-          client = null;
-          tools = [];
-          clearIdleTimer();
-          const activeLease = lease;
-          lease = null;
-          void activeLease?.dispose();
-          connectedArgs = null;
-          connectedSocketPath = null;
-          connectedGeneration = null;
-          emitConnection?.(false, reason);
+      if (endpoint.mode === "on-demand") {
+        const currentHelper = await inspectHelperStatus(endpoint);
+        if (currentHelper.active && currentHelper.socketPath !== null) {
+          targetSocket = currentHelper.socketPath;
+          helperGeneration = currentHelper.generation;
+          helperPid = currentHelper.pid;
+        } else if (options.allowOnDemandStart) {
+          const started = await ensureOnDemandRuntime(endpoint);
+          targetSocket = started.socketPath;
+          helperGeneration = started.generation;
+          helperPid = started.pid;
+        } else {
+          throw new Error("On-demand CUA runtime is currently idle; it will start on the first CUA tool action.");
         }
-      });
-      try {
-        await next.initialize("bb-plugin-cua-driver", PLUGIN_VERSION);
-        tools = await next.listTools();
-      } catch (error) {
-        const stderr = next.recentStderr;
-        next.close("initialize failed");
+      }
+
+      const binary = await resolveBinary();
+      if (binary === null) {
         throw new Error(
-          `cua-driver mcp did not start: ${error instanceof Error ? error.message : String(error)}${
-            stderr.length > 0 ? `\n${stderr}` : ""
-          }`,
+          "cua-driver is not installed on this machine. Install it from https://cua.ai/docs/how-to-guides/driver/install and run `cua-driver doctor`.",
         );
       }
-      client = next;
-      connectedArgs = wanted;
-      connectedSocketPath = targetSocket;
-      connectedGeneration = targetGeneration;
-      lease ??= context.experimental_retainWorker();
-      armIdleTimer();
-      emitConnection?.(true, "connected");
-      return next;
-    })();
-    try {
-      return await connecting;
-    } finally {
-      connecting = null;
+
+      const daemonPid = await ensureDaemonGrants(binary, grants, targetSocket, helperPid);
+      const targetGeneration = computeGeneration(targetSocket, daemonPid, helperGeneration);
+
+      if (connecting !== null) {
+        await connecting.catch(() => undefined);
+        continue;
+      }
+      if (
+        client !== null &&
+        !client.isClosed &&
+        (connectedArgs !== wanted || connectedSocketPath !== targetSocket || connectedGeneration !== targetGeneration)
+      ) {
+        disconnect("driver endpoint, grants, or generation changed");
+      }
+      if (client !== null && !client.isClosed) {
+        armIdleTimer();
+        return client;
+      }
+      const startEpoch = connectEpoch;
+      connecting = (async () => {
+        const mcpArgs = targetSocket !== null ? ["mcp", "--socket", targetSocket] : ["mcp"];
+        const child = deps.spawnMcp(binary, mcpArgs);
+        const next = new McpStdioClient(child);
+        next.onClose((reason) => {
+          if (client === next) {
+            client = null;
+            tools = [];
+            clearIdleTimer();
+            const activeLease = lease;
+            lease = null;
+            void activeLease?.dispose();
+            connectedArgs = null;
+            connectedSocketPath = null;
+            connectedGeneration = null;
+            emitConnection?.(false, reason);
+          }
+        });
+        try {
+          await next.initialize("bb-plugin-cua-driver", PLUGIN_VERSION);
+          const listed = await next.listTools();
+          if (startEpoch !== connectEpoch || client !== null) {
+            next.close("superseded during initialization");
+            throw new Error("Cua Driver connection was superseded during initialization.");
+          }
+          tools = listed;
+        } catch (error) {
+          const stderr = next.recentStderr;
+          next.close("initialize failed");
+          throw new Error(
+            `cua-driver mcp did not start: ${error instanceof Error ? error.message : String(error)}${
+              stderr.length > 0 ? `\n${stderr}` : ""
+            }`,
+          );
+        }
+        client = next;
+        connectedArgs = wanted;
+        connectedSocketPath = targetSocket;
+        connectedGeneration = targetGeneration;
+        lease ??= context.experimental_retainWorker();
+        armIdleTimer();
+        emitConnection?.(true, "connected");
+        return next;
+      })();
+      try {
+        return await connecting;
+      } catch (error) {
+        if (startEpoch !== connectEpoch && attempt < 3) continue;
+        throw error;
+      } finally {
+        connecting = null;
+      }
     }
+    throw new Error("Cua Driver connection could not stabilize after concurrent changes.");
   }
 
   function bindLifecycle(signal: AbortSignal): void {
@@ -735,7 +817,11 @@ export function createCuaHostEntry(deps: HostDependencies) {
               if (base.health !== null) base.ready = base.health.overall === "ok";
             }
             if (base.health === null) {
-              base.ready = null;
+              base.ready = false;
+              base.health = {
+                overall: "unknown",
+                summary: "Health report probe failed or is unavailable on this daemon.",
+              };
             }
           } else {
             base.ready = false;
@@ -932,10 +1018,19 @@ export function createCuaHostEntry(deps: HostDependencies) {
           void context.experimental_emitSignal("connectionChanged", { connected, reason });
         };
         const policy = classifyUpstreamTool(input.name);
-        if (policy?.group === "denied") {
+        if (policy === null || policy.group === "denied") {
           throw new Error(`Tool ${input.name} is blocked by Computer Use security policy.`);
         }
-        const active = await connect(context, input.grants, { allowOnDemandStart: true });
+        if (input.name === "end_session" && (client === null || client.isClosed)) {
+          const endpoint = safeEndpoint();
+          if (endpoint.mode === "on-demand") {
+            const currentHelper = await inspectHelperStatus(endpoint);
+            if (!currentHelper.active) {
+              return { content: [{ type: "text", text: "session already ended (on-demand runtime idle)" }], isError: false };
+            }
+          }
+        }
+        const active = await connect(context, input.grants, { allowOnDemandStart: input.name !== "end_session" });
         const args: Record<string, unknown> = { ...input.arguments };
         for (const managedKey of PLUGIN_MANAGED_ARGUMENTS) delete args[managedKey];
         if (input.session !== undefined && acceptsSession(input.name)) {

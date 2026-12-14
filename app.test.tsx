@@ -481,4 +481,39 @@ describe("settings sections", () => {
     expect(slot.queryByText("Runtime readiness")).toBeNull();
     slot.lifecycle.unmount();
   });
+
+  it("does not display Ready on Linux when readiness has not been verified (null)", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const section = app.settingsSections.find((candidate) => candidate.id === "driver-machines")!;
+    const unknownLinuxHost = {
+      id: "host_linux_unk",
+      name: "vps-unk",
+      status: "connected",
+      driver: {
+        platform: "linux",
+        installed: true,
+        binaryPath: "/home/d/.local/bin/cua-driver",
+        version: "0.73.7",
+        daemonRunning: true,
+        ready: null,
+        health: null,
+        permissions: null,
+        connected: false,
+        latestVersion: "0.73.7",
+        updateAvailable: false,
+        toolCount: null,
+        error: null,
+        checkedAt: "2026-12-14T00:00:00.000Z",
+      },
+      install: { running: false, ok: null, exitCode: null, step: null, tail: [], startedAt: null, finishedAt: null },
+    };
+    const slot = renderSlot(section, {}, {
+      rpc: { getState: () => ({ ...baseState, hosts: [unknownLinuxHost] }) },
+    });
+
+    const machine = await slot.findByRole("button", { name: /^vps-unk setup, online, Setup needs attention/ });
+    expect(machine.textContent).toContain("Setup needs attention");
+    expect(await slot.findByText("Not checked")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
 });

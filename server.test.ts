@@ -613,7 +613,57 @@ describe("cua-driver server", () => {
     const cfgAfter = await genHarness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
     expect(Object.keys((cfgAfter.tools.find((t) => t.name === "cua_click")?.inputSchema as { properties: object }).properties)).not.toContain("gen1_only");
 
+    // Re-check null <-> non-null generation invalidation
+    currentGen = null as unknown as string;
+    await genHarness.behavior.callRpc("refreshStatus", { hostId: "host_9" });
+
     expect(hostCalls.length).toBeGreaterThan(0);
+  });
+
+  it("blocks concurrent revocation occurring during async status resolution before dispatch", async () => {
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+    const dispatched: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { signedInBrowserProfiles: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1", providerId: "claude-code" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [{ id: "claude-code", displayName: "Claude Code", available: true }] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") {
+          await statusGate;
+          return readyStatus();
+        }
+        if (method === "callTool") {
+          dispatched.push(input);
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    // Start existing-profile call; while status probe is in-flight, revoke signedInBrowserProfiles + browserTools
+    const pendingCall = harness.behavior.callAgentTool("cua_browser_prepare", {
+      pid: 7,
+      window_id: 3,
+      strategy: { kind: "existing_profile" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await harness.behavior.setSettings({ signedInBrowserProfiles: false, browserTools: false, mode: "off" });
+    releaseStatus();
+
+    const result = structured(await pendingCall);
+    expect(result.isError).toBe(true);
+    expect(dispatched).toEqual([]);
   });
 
   it("serves accurate 0.73.7 first-turn schemas including new safe browser tools and excludes unsafe tools", async () => {
