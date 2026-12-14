@@ -164,8 +164,8 @@ export function resolveHostEndpoint(
       supportsExistingProfileGrant: false,
     };
   }
-  if (modeRaw !== undefined && modeRaw.length > 0 && modeRaw !== "default") {
-    throw new Error(`Unsupported BB_CUA_ENDPOINT_MODE value: ${modeRaw}.`);
+  if (deps.env.BB_CUA_ENDPOINT_MODE !== undefined && modeRaw !== "default") {
+    throw new Error(`Unsupported BB_CUA_ENDPOINT_MODE value: ${modeRaw && modeRaw.length > 0 ? modeRaw : "<empty>"}.`);
   }
   if (modeRaw === "default") {
     if (socketPath !== null) {

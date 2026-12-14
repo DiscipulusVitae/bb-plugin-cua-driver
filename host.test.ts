@@ -1542,8 +1542,10 @@ describe("cua host entry", () => {
   });
 
   it("enforces V11 authorized-host mode, rejects unknown modes/static grants, pins Chrome pid/window/tab, and blocks handoff replay & revocation", async () => {
-    // 1. Endpoint config guardrails: fail closed on unknown mode, keep static/on-demand unprivileged, default intact
+    // 1. Endpoint config guardrails: fail closed on unknown/blank explicit mode, keep static/on-demand unprivileged, default intact
     expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_ENDPOINT_MODE: "bogus-mode" } })).toThrow(/Unsupported BB_CUA_ENDPOINT_MODE/);
+    expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_ENDPOINT_MODE: "" } })).toThrow(/Unsupported BB_CUA_ENDPOINT_MODE/);
+    expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_ENDPOINT_MODE: "   " } })).toThrow(/Unsupported BB_CUA_ENDPOINT_MODE/);
     expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_ENDPOINT_MODE: "authorized-host" } })).toThrow(/BB_CUA_RUNTIME_HELPER/);
     expect(resolveHostEndpoint({ platform: "linux", env: { BB_CUA_SOCKET: "/tmp/custom.sock" } }).supportsExistingProfileGrant).toBe(false);
     expect(resolveHostEndpoint({ platform: "linux", env: {} })).toEqual({
