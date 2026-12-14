@@ -498,8 +498,8 @@ export default async function plugin(bb: BbPluginApi) {
     const cached = hostByThread.get(threadId);
     if (cached !== undefined && providerByThread.has(threadId)) return cached;
     const thread = await bb.sdk.threads.get({ threadId });
-    if (typeof thread.providerId === "string" && thread.providerId.length > 0 && !providerByThread.has(threadId)) {
-      providerByThread.set(threadId, thread.providerId);
+    if (typeof thread.providerId === "string" && thread.providerId.trim().length > 0 && !providerByThread.has(threadId)) {
+      providerByThread.set(threadId, thread.providerId.trim());
       if (providerByThread.size > 4096) {
         const oldest = providerByThread.keys().next().value;
         if (oldest !== undefined) providerByThread.delete(oldest);
@@ -549,7 +549,10 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (options.threadId !== undefined) {
       const providerId = providerByThread.get(options.threadId);
-      if (providerId !== undefined && resolveProviderDecision(policy(), providerId) !== "cua") {
+      if (providerId === undefined) {
+        return "Thread provider identity could not be resolved; Computer Use request denied.";
+      }
+      if (resolveProviderDecision(policy(), providerId) !== "cua") {
         return `Computer Use is not enabled for provider ${providerId}.`;
       }
     }
@@ -642,8 +645,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function ensureThreadProvider(threadId: string): Promise<void> {
     if (providerByThread.has(threadId)) return;
     const thread = await bb.sdk.threads.get({ threadId });
-    if (typeof thread.providerId === "string" && thread.providerId.length > 0) {
-      providerByThread.set(threadId, thread.providerId);
+    if (typeof thread.providerId === "string" && thread.providerId.trim().length > 0) {
+      providerByThread.set(threadId, thread.providerId.trim());
       if (providerByThread.size > 4096) {
         const oldest = providerByThread.keys().next().value;
         if (oldest !== undefined) providerByThread.delete(oldest);

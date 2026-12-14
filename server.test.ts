@@ -699,6 +699,36 @@ describe("cua-driver server", () => {
     );
     expect(cliExplicitHost.exitCode).toBe(1);
     expect(dispatched).toEqual([]);
+
+    // Unresolved / empty providerId fails closed on both agent tool and CLI paths
+    const emptyProj = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: {},
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_empty", providerId: "" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") return readyStatus();
+        if (method === "callTool") {
+          dispatched.push(input);
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(emptyProj.bb);
+    const unresolvedCli = await emptyProj.harness.behavior.runCli(
+      ["call", "list_apps", "{}", "--host", "host_9"],
+      { threadId: "thr_empty" },
+    );
+    expect(unresolvedCli.exitCode).toBe(1);
+    expect(structured(await emptyProj.harness.behavior.callAgentTool("cua_click", { pid: 1 })).isError).toBe(true);
+    expect(dispatched).toEqual([]);
   });
 
   it("serves accurate 0.73.7 first-turn schemas including new safe browser tools and excludes unsafe tools", async () => {
