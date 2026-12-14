@@ -637,6 +637,8 @@ describe("cua host entry", () => {
     const helperBin = "/usr/local/libexec/bb-cua-runtime";
     let helperRunning = false;
     let helperGeneration = "gen-1";
+    let activeOwnerId = "";
+    let activeLeaseId = "";
     const server = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
     const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
       if (command === helperBin) {
@@ -645,7 +647,14 @@ describe("cua host entry", () => {
             code: 0,
             stdout: JSON.stringify(
               helperRunning
-                ? { active: true, socketPath: "/run/user/1002/bb-cua/cua.sock", pid: 4444, generation: helperGeneration }
+                ? {
+                    active: true,
+                    ownerId: activeOwnerId,
+                    leaseId: activeLeaseId,
+                    socketPath: "/run/user/1002/bb-cua/cua.sock",
+                    pid: 4444,
+                    generation: helperGeneration,
+                  }
                 : { active: false },
             ),
             stderr: "",
@@ -653,9 +662,17 @@ describe("cua host entry", () => {
         }
         if (args[0] === "ensure") {
           helperRunning = true;
+          activeOwnerId = args[args.indexOf("--owner") + 1] ?? "";
+          activeLeaseId = args[args.indexOf("--lease") + 1] ?? "";
           return {
             code: 0,
-            stdout: JSON.stringify({ socketPath: "/run/user/1002/bb-cua/cua.sock", pid: 4444, generation: helperGeneration }),
+            stdout: JSON.stringify({
+              ownerId: activeOwnerId,
+              leaseId: activeLeaseId,
+              socketPath: "/run/user/1002/bb-cua/cua.sock",
+              pid: 4444,
+              generation: helperGeneration,
+            }),
             stderr: "",
           };
         }
@@ -737,8 +754,13 @@ describe("cua host entry", () => {
       endpoint: { generation: "gen-1", socketPath: "/run/user/1002/bb-cua/cua.sock" },
     });
 
-    // Generation change invalidates stale MCP connection and reconnects
+    // Generation mismatch without local disconnect fails closed (no guessed adoption), releasing stale lease cleanly;
+    // next call after helper becomes idle starts fresh gen-2 cleanly.
     helperGeneration = "gen-2";
+    await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(
+      /mismatch/i,
+    );
+    expect(helperRunning).toBe(false);
     await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
     expect(spawnMcp).toHaveBeenCalledTimes(2);
 
@@ -751,14 +773,40 @@ describe("cua host entry", () => {
     const helperBin = "/usr/local/libexec/bb-cua-runtime";
     const sockPath = "/run/user/1002/bb-cua/cua.sock";
     let daemonArgs = `serve --socket ${sockPath}`;
+    let helperRunning = false;
+    let activeOwnerId = "";
+    let activeLeaseId = "";
     const server = fakeMcpServer([
       { name: "list_apps", inputSchema: { type: "object", properties: {} } },
       { name: "browser_prepare", inputSchema: { type: "object", properties: { session: { type: "string" }, strategy: { type: "object" } } } },
     ]);
     const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
       if (command === helperBin) {
-        if (args[0] === "status") return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath, pid: 4444, generation: "gen-1" }), stderr: "" };
-        if (args[0] === "release") return { code: 0, stdout: "", stderr: "" };
+        if (args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify(
+              helperRunning
+                ? { active: true, ownerId: activeOwnerId, leaseId: activeLeaseId, socketPath: sockPath, pid: 4444, generation: "gen-1" }
+                : { active: false },
+            ),
+            stderr: "",
+          };
+        }
+        if (args[0] === "ensure") {
+          helperRunning = true;
+          activeOwnerId = args[args.indexOf("--owner") + 1] ?? "";
+          activeLeaseId = args[args.indexOf("--lease") + 1] ?? "";
+          return {
+            code: 0,
+            stdout: JSON.stringify({ ownerId: activeOwnerId, leaseId: activeLeaseId, socketPath: sockPath, pid: 4444, generation: "gen-1" }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "release") {
+          helperRunning = false;
+          return { code: 0, stdout: "", stderr: "" };
+        }
       }
       if (command === "ps") return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver ${daemonArgs}\n`, stderr: "" };
       if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
@@ -818,6 +866,8 @@ describe("cua host entry", () => {
     let helperRunning = false;
     let currentGenNum = 0;
     let activePid = 4400;
+    let activeOwnerId = "";
+    let activeLeaseId = "";
     const timeline: string[] = [];
     let releaseEnsureGate: (() => void) | null = null;
     let releaseGate: (() => void) | null = null;
@@ -890,7 +940,7 @@ describe("cua host entry", () => {
             code: 0,
             stdout: JSON.stringify(
               helperRunning
-                ? { active: true, socketPath: sockPath, pid: activePid, generation: `gen-${currentGenNum}` }
+                ? { active: true, ownerId: activeOwnerId, leaseId: activeLeaseId, socketPath: sockPath, pid: activePid, generation: `gen-${currentGenNum}` }
                 : { active: false },
             ),
             stderr: "",
@@ -910,14 +960,17 @@ describe("cua host entry", () => {
           currentGenNum += 1;
           activePid += 1;
           helperRunning = true;
+          activeOwnerId = args[args.indexOf("--owner") + 1] ?? "";
+          activeLeaseId = args[args.indexOf("--lease") + 1] ?? "";
           timeline.push(`ensure:done:gen-${currentGenNum}`);
           return {
             code: 0,
             stdout: JSON.stringify({
+              ownerId: activeOwnerId,
+              leaseId: activeLeaseId,
               socketPath: sockPath,
               pid: activePid,
               generation: `gen-${currentGenNum}`,
-              leaseId: args[args.indexOf("--lease") + 1],
             }),
             stderr: "",
           };
@@ -1036,7 +1089,9 @@ describe("cua host entry", () => {
   it("verifies socket owner UID/PID/reuse on no-grant on-demand and marks helper errors unavailable rather than standby", async () => {
     const helperBin = "/usr/local/libexec/bb-cua-runtime";
     const sockPath = "/run/user/1002/bb-cua/cua.sock";
-    let helperMode: "ok" | "error" | "badjson" | "missing_pid" = "error";
+    let helperMode: "idle" | "ok" | "error" | "badjson" | "missing_pid" | "missing_lease" = "error";
+    let activeOwnerId = "";
+    let activeLeaseId = "";
     let provenance: SocketOwnerProvenance | null = { uid: 9999, pid: 4444, startTimeTicks: "11", socketPath: sockPath };
     const server = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
     const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
@@ -1044,9 +1099,41 @@ describe("cua host entry", () => {
         if (helperMode === "error") return { code: 1, stdout: "", stderr: "systemd socket missing" };
         if (helperMode === "badjson") return { code: 0, stdout: "{bad", stderr: "" };
         if (helperMode === "missing_pid") return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath }), stderr: "" };
-        return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath, pid: 4444, generation: "gen-1" }), stderr: "" };
+        if (helperMode === "missing_lease") return { code: 0, stdout: JSON.stringify({ active: true, socketPath: sockPath, pid: 4444, generation: "gen-1" }), stderr: "" };
+        if (helperMode === "idle") return { code: 0, stdout: JSON.stringify({ active: false }), stderr: "" };
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            active: true,
+            ownerId: activeOwnerId || "bb-host-test-fixed",
+            leaseId: activeLeaseId || "bb-host-test-fixed-L1",
+            socketPath: sockPath,
+            pid: 4444,
+            generation: "gen-1",
+          }),
+          stderr: "",
+        };
       }
-      if (command === helperBin && args[0] === "release") return { code: 0, stdout: "", stderr: "" };
+      if (command === helperBin && args[0] === "ensure") {
+        activeOwnerId = args[args.indexOf("--owner") + 1] ?? "";
+        activeLeaseId = args[args.indexOf("--lease") + 1] ?? "";
+        helperMode = "ok";
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ownerId: activeOwnerId,
+            leaseId: activeLeaseId,
+            socketPath: sockPath,
+            pid: 4444,
+            generation: "gen-1",
+          }),
+          stderr: "",
+        };
+      }
+      if (command === helperBin && args[0] === "release") {
+        helperMode = "idle";
+        return { code: 0, stdout: "", stderr: "" };
+      }
       if (command === "ps") return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver serve --socket ${sockPath}\n`, stderr: "" };
       if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
       if (args.includes("status")) return { code: 0, stdout: `socket: ${sockPath}\npid: 4444\n`, stderr: "" };
@@ -1056,6 +1143,7 @@ describe("cua host entry", () => {
     const { entry } = deps({
       platform: "linux",
       uid: 1002,
+      hostOwnerId: "bb-host-test-fixed",
       env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
       fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
       homeDir: "/home/d",
@@ -1066,25 +1154,30 @@ describe("cua host entry", () => {
     const harness = experimental_createHostEntryHarness(entry);
 
     // Helper errors/malformed JSON/incomplete active metadata become unavailable, never standby
-    for (const mode of ["error", "badjson", "missing_pid"] as const) {
+    for (const mode of ["error", "badjson", "missing_pid", "missing_lease"] as const) {
       helperMode = mode;
       const st = await harness.experimental_call("status", { probeDaemon: true });
       expect(st).toMatchObject({ daemonRunning: false, ready: false, health: { overall: "unavailable" } });
     }
 
-    // With helper active and grants=[], foreign UID fails closed
-    helperMode = "ok";
+    // With helper idle -> ensure checks foreign UID, mismatched PID, missing provenance
+    helperMode = "idle";
     await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/owned by uid 9999/i);
 
-    // Mismatched PID fails closed
+    // Release clean, reset provenance test
+    await harness.experimental_call("disconnect", null).catch(() => undefined);
+    helperMode = "idle";
     provenance = { uid: 1002, pid: 7777, startTimeTicks: "11", socketPath: sockPath };
     await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/owned by pid 7777/i);
 
-    // Missing kernel socket provenance fails closed
+    await harness.experimental_call("disconnect", null).catch(() => undefined);
+    helperMode = "idle";
     provenance = null;
     await expect(harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(/kernel socket ownership/i);
 
     // Valid provenance connects; subsequent PID reuse (same gen/pid, changed startTimeTicks) fails closed
+    await harness.experimental_call("disconnect", null).catch(() => undefined);
+    helperMode = "idle";
     provenance = { uid: 1002, pid: 4444, startTimeTicks: "11", socketPath: sockPath };
     await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
     provenance = { uid: 1002, pid: 4444, startTimeTicks: "22", socketPath: sockPath };
@@ -1157,29 +1250,39 @@ describe("cua host entry", () => {
     ).rejects.toThrow(/owned by uid 9999/i);
     await staticHarness.experimental_dispose();
 
-    // 2. On-demand rotation A/g1/123 -> B/g2/456 releases exact A/g1/123/leaseA identity, and dispose waits for pending ensure
+    // 2. Strict owner/lease contract + exact release on disconnect/generation mismatch + dispose awaits delayed ensure + release failure surfacing
     const helperBin = "/usr/local/libexec/bb-cua-runtime";
     const sockA = "/run/user/1002/bb-cua/a.sock";
-    const sockB = "/run/user/1002/bb-cua/b.sock";
-    let phase: "A" | "B" = "A";
     let helperRunning = false;
+    let statusOverride: Record<string, unknown> | null = null;
+    let ensureOverride: Record<string, unknown> | null = null;
+    let releaseFails = false;
+    let ensureCalls = 0;
     let delayedEnsureGate: (() => void) | null = null;
-    const releasedCalls: Array<{ lease: string; gen: string; sock: string; pid: string }> = [];
+    const releasedCalls: Array<{ owner: string; lease: string; gen: string; sock: string; pid: string }> = [];
+    let lastEnsureOwner = "";
+    let lastEnsureLease = "";
+
     const odExec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
       if (command === helperBin) {
         if (args[0] === "status") {
+          if (statusOverride !== null) return { code: 0, stdout: JSON.stringify(statusOverride), stderr: "" };
           if (!helperRunning) return { code: 0, stdout: JSON.stringify({ active: false }), stderr: "" };
           return {
             code: 0,
-            stdout: JSON.stringify(
-              phase === "A"
-                ? { active: true, socketPath: sockA, pid: 123, generation: "g1", leaseId: "lease-A" }
-                : { active: true, socketPath: sockB, pid: 456, generation: "g2", leaseId: "lease-B" },
-            ),
+            stdout: JSON.stringify({
+              active: true,
+              ownerId: lastEnsureOwner,
+              leaseId: lastEnsureLease,
+              socketPath: sockA,
+              pid: 123,
+              generation: "g1",
+            }),
             stderr: "",
           };
         }
         if (args[0] === "ensure") {
+          ensureCalls += 1;
           if (delayedEnsureGate !== null) {
             await new Promise<void>((resolve) => {
               const prev = delayedEnsureGate!;
@@ -1189,15 +1292,22 @@ describe("cua host entry", () => {
               };
             });
           }
+          if (ensureOverride !== null) return { code: 0, stdout: JSON.stringify(ensureOverride), stderr: "" };
           helperRunning = true;
+          lastEnsureOwner = args[args.indexOf("--owner") + 1] ?? "";
+          lastEnsureLease = args[args.indexOf("--lease") + 1] ?? "";
           return {
             code: 0,
-            stdout: JSON.stringify({ socketPath: sockA, pid: 123, generation: "g1", leaseId: "lease-A" }),
+            stdout: JSON.stringify({ ownerId: lastEnsureOwner, leaseId: lastEnsureLease, socketPath: sockA, pid: 123, generation: "g1" }),
             stderr: "",
           };
         }
         if (args[0] === "release") {
+          if (releaseFails) {
+            return { code: 1, stdout: JSON.stringify({ released: false, error: "systemd stop failed" }), stderr: "systemd stop failed" };
+          }
           releasedCalls.push({
+            owner: args[args.indexOf("--owner") + 1] ?? "",
             lease: args[args.indexOf("--lease") + 1] ?? "",
             gen: args[args.indexOf("--generation") + 1] ?? "",
             sock: args[args.indexOf("--socket") + 1] ?? "",
@@ -1208,22 +1318,17 @@ describe("cua host entry", () => {
         }
       }
       if (command === "ps") {
-        const p = phase === "A" ? 123 : 456;
-        const s = phase === "A" ? sockA : sockB;
-        return { code: 0, stdout: `1002 ${p} /home/d/.local/bin/cua-driver serve --socket ${s}\n`, stderr: "" };
+        return { code: 0, stdout: `1002 123 /home/d/.local/bin/cua-driver serve --socket ${sockA}\n`, stderr: "" };
       }
       if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
-      if (args.includes("status")) {
-        const p = phase === "A" ? 123 : 456;
-        const s = phase === "A" ? sockA : sockB;
-        return { code: 0, stdout: `socket: ${s}\npid: ${p}\n`, stderr: "" };
-      }
+      if (args.includes("status")) return { code: 0, stdout: `socket: ${sockA}\npid: 123\n`, stderr: "" };
       return { code: 1, stdout: "", stderr: "" };
     });
     const odServer = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
     const odHost = deps({
       platform: "linux",
       uid: 1002,
+      hostOwnerId: "bb-host-v7-A",
       env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
       fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
       homeDir: "/home/d",
@@ -1231,25 +1336,70 @@ describe("cua host entry", () => {
       server: odServer,
       inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
         uid: 1002,
-        pid: phase === "A" ? 123 : 456,
-        startTimeTicks: phase === "A" ? "111" : "222",
+        pid: 123,
+        startTimeTicks: "111",
         socketPath,
       }),
     });
     const odHarness = experimental_createHostEntryHarness(odHost.entry);
+
+    // Refuses to adopt unexpected active lease with no local ownership or wrong owner/missing leaseId
+    statusOverride = { active: true, ownerId: "bb-host-v7-A", leaseId: "unowned-L9", socketPath: sockA, pid: 123, generation: "g1" };
+    ensureCalls = 0;
+    await expect(odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(
+      /refusing guessed adoption/i,
+    );
+    expect(ensureCalls).toBe(0);
+
+    statusOverride = { active: true, ownerId: "foreign-owner", leaseId: "L9", socketPath: sockA, pid: 123, generation: "g1" };
+    await expect(odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(
+      /different owner/i,
+    );
+
+    // Refuses ensure returning missing/mismatched leaseId without unbounded retries
+    statusOverride = null;
+    helperRunning = false;
+    ensureOverride = { ownerId: "bb-host-v7-A", leaseId: "wrong-lease", socketPath: sockA, pid: 123, generation: "g1" };
+    ensureCalls = 0;
+    await expect(odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(
+      /mismatched requested lease/i,
+    );
+    expect(ensureCalls).toBe(1);
+
+    // Valid ensure succeeds, then generation/lease mismatch triggers 1-shot release of exact old lease and fails closed
+    ensureOverride = null;
     await odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
-    phase = "B";
+    statusOverride = { active: true, ownerId: "bb-host-v7-A", leaseId: lastEnsureLease, socketPath: sockA, pid: 123, generation: "g-mutated" };
+    await expect(odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] })).rejects.toThrow(
+      /lease mismatch/i,
+    );
+    expect(releasedCalls).toContainEqual({
+      owner: "bb-host-v7-A",
+      lease: lastEnsureLease,
+      gen: "g1",
+      sock: sockA,
+      pid: "123",
+    });
+
+    // Release failure surfaces explicitly on disconnect and marks status unavailable rather than claiming clean standby
+    statusOverride = null;
+    helperRunning = false;
     await odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
-    expect(releasedCalls).toContainEqual({ lease: "lease-A", gen: "g1", sock: sockA, pid: "123" });
+    releaseFails = true;
+    await expect(odHarness.experimental_call("disconnect", null)).rejects.toThrow(/release failed/i);
+    helperRunning = false;
+    const afterFailedRelease = await odHarness.experimental_call("status", { probeDaemon: true });
+    expect(afterFailedRelease).toMatchObject({ ready: false, health: { overall: "unavailable" } });
+    releaseFails = false;
     await odHarness.experimental_dispose();
 
     // 3. dispose() waits for delayed ensure and releases orphan before resolving
     releasedCalls.length = 0;
     helperRunning = false;
-    phase = "A";
     const odHost2 = deps({
       platform: "linux",
       uid: 1002,
+      hostOwnerId: "bb-host-v7-B",
       env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
       fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
       homeDir: "/home/d",
@@ -1278,7 +1428,13 @@ describe("cua host entry", () => {
     await disposePromise;
     expect(disposeDone).toBe(true);
     expect(helperRunning).toBe(false);
-    expect(releasedCalls).toContainEqual({ lease: "lease-A", gen: "g1", sock: sockA, pid: "123" });
+    expect(releasedCalls).toContainEqual({
+      owner: "bb-host-v7-B",
+      lease: "bb-host-v7-B-L1",
+      gen: "g1",
+      sock: sockA,
+      pid: "123",
+    });
     await expect(pendingCall).rejects.toThrow(/disconnected/i);
   });
 });

@@ -979,4 +979,70 @@ describe("cua-driver server", () => {
     expect(blockedAction.isError).toBe(true);
     expect(JSON.stringify(blockedAction)).toContain("unavailable");
   });
+
+  it("denies global mode/policy mutations and install/update/grant from thread CLI while keeping read-only policy and operator mutations", async () => {
+    const rpcCalls: string[] = [];
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { mode: "off", passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: {
+          get: async () => ({ ...makeThreadResponse({ id: "thr_codex", providerId: "codex" }), environmentId: "env_9" }),
+        },
+        environments: { get: async () => ({ id: "env_9", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "host-9", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        rpcCalls.push(method);
+        if (method === "status") return readyStatus();
+        if (method === "install") return { running: false, ok: true, exitCode: 0, step: "done", tail: [], startedAt: null, finishedAt: null };
+        if (method === "grantPermissions") return { ok: true, output: "granted" };
+        return {};
+      },
+    });
+    await plugin(bb);
+    // Operator disables codex override
+    expect((await harness.behavior.runCli(["policy", "codex", "off"])).exitCode).toBe(0);
+    rpcCalls.length = 0;
+
+    // Disabled thread on its OWN host (implicit and explicit --host host_9) CANNOT self-enable via mode or policy
+    for (const argv of [
+      ["mode", "cua-everywhere"],
+      ["mode", "cua-everywhere", "--host", "host_9"],
+      ["policy", "codex", "cua"],
+      ["policy", "codex", "cua", "--host", "host_9"],
+      ["policy", "codex"],
+      ["install", "--yes"],
+      ["install", "--yes", "--host", "host_9"],
+      ["update", "--yes"],
+      ["update", "--yes", "--host", "host_9"],
+      ["grant"],
+      ["grant", "--host", "host_9"],
+    ]) {
+      const res = await harness.behavior.runCli(argv, { threadId: "thr_codex" });
+      expect(res.exitCode, argv.join(" ")).toBe(1);
+      expect(res.stderr).toMatch(/operator CLI/i);
+    }
+    expect(rpcCalls).toEqual([]);
+
+    // Read-only `bb cua policy` and `bb cua status` stay allowed inside thread context
+    const readOnlyPolicy = await harness.behavior.runCli(["policy", "--json"], { threadId: "thr_codex" });
+    expect(readOnlyPolicy.exitCode).toBe(0);
+    const parsedState = JSON.parse(readOnlyPolicy.stdout) as { mode: string; providers: Array<{ id: string; override: string }> };
+    expect(parsedState.mode).toBe("off");
+    expect((await harness.behavior.runCli(["status"], { threadId: "thr_codex" })).exitCode).toBe(0);
+
+    // Disabled provider did NOT self-enable via blocked CLI commands
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 1 }, { threadId: "thr_codex" })).isError).toBe(true);
+
+    // Operator CLI (no threadId) retains full mode, policy override, install, and grant capabilities
+    expect((await harness.behavior.runCli(["mode", "prefer-native"])).exitCode).toBe(0);
+    expect((await harness.behavior.runCli(["policy", "codex", "cua"])).exitCode).toBe(0);
+    expect((await harness.behavior.runCli(["install", "--yes", "--host", "host_9"])).exitCode).toBe(0);
+    expect((await harness.behavior.runCli(["grant", "--host", "host_9"])).exitCode).toBe(0);
+    expect(rpcCalls).toEqual(expect.arrayContaining(["install", "grantPermissions"]));
+  });
 });

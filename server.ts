@@ -1027,6 +1027,12 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 0, stdout: json ? JSON.stringify(status) : `${readinessLine(status)}\n${JSON.stringify(status, null, 2)}` };
         }
         if (command === "policy") {
+          if (ctx.threadId !== undefined && rest.length !== 0) {
+            return {
+              exitCode: 1,
+              stderr: "Provider policy override changes are restricted to operator CLI (outside thread context).",
+            };
+          }
           if (rest.length === 2) {
             const [providerId, override] = rest;
             if (!PROVIDER_OVERRIDES.includes(override as ProviderOverride)) {
@@ -1043,6 +1049,12 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: 0, stdout: json ? JSON.stringify(state) : [`mode: ${state.mode}`, ...lines].join("\n") };
         }
         if (command === "mode") {
+          if (ctx.threadId !== undefined) {
+            return {
+              exitCode: 1,
+              stderr: "Global Computer Use routing mode changes are restricted to operator CLI (outside thread context).",
+            };
+          }
           const mode = rest[0];
           if (!ROUTING_MODES.includes(mode as RoutingMode)) {
             return { exitCode: 1, stderr: `Mode must be one of ${ROUTING_MODES.join(", ")}.` };
@@ -1087,6 +1099,12 @@ export default async function plugin(bb: BbPluginApi) {
           return { exitCode: result.isError ? 1 : 0, stdout: json ? JSON.stringify(result) : text };
         }
         if (command === "update") {
+          if (ctx.threadId !== undefined) {
+            return {
+              exitCode: 1,
+              stderr: "Driver update is restricted to operator CLI (outside thread context).",
+            };
+          }
           const hostId = await targetHost();
           const status = await refreshStatus(hostId, true);
           if (!status.installed) return { exitCode: 1, stderr: "Cua Driver is not installed on that machine; run `bb cua install --yes` first." };
@@ -1106,6 +1124,12 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
         if (command === "install" || command === "update") {
+          if (ctx.threadId !== undefined) {
+            return {
+              exitCode: 1,
+              stderr: "Driver install and update are restricted to operator CLI (outside thread context).",
+            };
+          }
           if (!yes) {
             return {
               exitCode: 1,
@@ -1132,6 +1156,12 @@ export default async function plugin(bb: BbPluginApi) {
           };
         }
         if (command === "grant") {
+          if (ctx.threadId !== undefined) {
+            return {
+              exitCode: 1,
+              stderr: "Driver permission grant is restricted to operator CLI (outside thread context).",
+            };
+          }
           const result = await grantPermissions(await targetHost());
           return { exitCode: result.ok ? 0 : 1, stdout: json ? JSON.stringify(result) : result.output };
         }
