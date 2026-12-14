@@ -10,6 +10,28 @@ They act in the background by default: no focus steal, no cursor hijack.
 This skill is condensed from the upstream Cua Driver skill pack (MIT, Cua AI,
 Inc.); tool names here carry the `cua_` prefix.
 
+## Route and host preflight
+
+Choose from the actual execution host and registered tools, not permission mode. A sandbox-local
+shell, missing local CDP endpoint, or local `UNAVAILABLE` describes that execution context; it does
+not prove the VPS browser owner is down. Honor approval prompts and never widen permissions to make
+a route work.
+
+- **BB CUA bridge (`cua_*`)**: use for the thread machine's authorized GUI task. On VPS, read
+  owner status from that host and re-attest owner PID, window ID, and generation; then check
+  `cua_status` and `cua_list_windows`. Attach to the exact existing-profile window with
+  `cua_browser_prepare({pid,window_id,strategy:{kind:'existing_profile'},delivery_mode:'background',allow_launch:false})`.
+  Bind only the selected owned fixture tab, use its exact target/tab IDs, and stay background-only.
+  After session expiry or owner handoff, attach and bind again with fresh state.
+- **Native provider CUA (`mcp__cua_driver__*`)** is a separate surface; use it only when it is
+  registered for the current provider and target host. **`chrome_devtools`** is persistent Chrome
+  browser transport, not native CUA; use exact owned tabs. Create or close only owned fixture pages
+  with its existing `new_page` / `close_page` tools; the BB CUA bridge does not expose tab creation.
+- VPS supports a verified `HEADLESS_SERVICE` ↔ `GUI_OPERATOR` handoff; re-attest the owner after
+  it. No agent-invocable whole-window graceful close was found: use the normal GUI window X and the
+  existing operator lifecycle. See the [VPS runbook, PR #75](https://github.com/DiscipulusVitae/vps/pull/75)
+  (reviewed HEAD `d8110b8cba5d2a24c48f6000aec1a112b63b3ea1`) for host-specific details.
+
 ## Pick the narrowest route first
 
 1. Non-GUI outcome (file move, data export, build) → use your shell, files,
