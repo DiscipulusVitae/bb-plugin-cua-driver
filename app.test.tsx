@@ -480,6 +480,25 @@ describe("settings sections", () => {
     expect(await slot.findByText("Automatic")).toBeTruthy();
     expect(slot.queryByText("Runtime readiness")).toBeNull();
     slot.lifecycle.unmount();
+
+    const unavailableHost = {
+      ...onDemandHost,
+      id: "host_linux_err",
+      name: "vps-err",
+      driver: {
+        ...onDemandHost.driver,
+        ready: false,
+        health: { overall: "unavailable", summary: "On-demand CUA runtime helper status failed." },
+      },
+    };
+    const slotErr = renderSlot(section, {}, {
+      rpc: { getState: () => ({ ...baseState, hosts: [unavailableHost] }) },
+    });
+    const errMachine = await slotErr.findByRole("button", { name: /^vps-err setup, online, Setup needs attention/ });
+    expect(errMachine.textContent).toContain("Setup needs attention");
+    expect(await slotErr.findByText("Runtime readiness")).toBeTruthy();
+    expect(await slotErr.findByText("Action required")).toBeTruthy();
+    slotErr.lifecycle.unmount();
   });
 
   it("does not display Ready on Linux when readiness has not been verified (null)", async () => {

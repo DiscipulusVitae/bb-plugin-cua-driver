@@ -456,7 +456,10 @@ function setupChecks(host: Host): SetupCheck[] {
     },
   ];
   if (driver?.installed) {
-    const isOnDemandStandby = driver.endpoint?.mode === "on-demand" && driver.daemonRunning === false;
+    const isOnDemandStandby =
+      driver.endpoint?.mode === "on-demand" &&
+      driver.daemonRunning === false &&
+      driver.health?.overall === "standby";
     checks.push({
       label: "Driver service",
       detail:

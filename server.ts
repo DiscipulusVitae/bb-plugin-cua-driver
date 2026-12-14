@@ -156,9 +156,9 @@ function readinessLine(status: DriverStatus | null): string {
       `macOS permissions are missing or unconfirmed: ${missing.join(", ")}. Open ${SETTINGS_PATH}, expand this machine, and select Grant macOS permissions.`,
     );
   }
-  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false) {
+  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false && status.health?.overall === "standby") {
     parts.push("On-demand CUA runtime is idle (starts automatically on the first CUA tool call).");
-  } else if (status.health?.overall === "degraded" || status.ready === false) {
+  } else if (status.health?.overall === "unavailable" || status.health?.overall === "degraded" || status.ready === false) {
     parts.push(
       `Computer Use is NOT ready (${status.health?.summary ?? "runtime health degraded"}). Run \`bb cua status\` or open ${SETTINGS_PATH}.`,
     );
@@ -187,8 +187,14 @@ function setupGuidance(status: DriverStatus, hostId: string, upstream?: string):
       `CLI alternative: \`bb cua grant --host ${hostId}\`. Retry the tool after the checklist shows Ready.`,
     ].join("\n\n");
   }
-  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false) {
+  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false && status.health?.overall === "standby") {
     return null;
+  }
+  if (status.health !== undefined && status.health !== null && status.health.overall === "unavailable") {
+    return [
+      `Computer Use is unavailable on ${hostId} and cannot run \`${upstream ?? "this tool"}\`: ${status.health.summary ?? "runtime helper error"}.`,
+      `[Open Computer Use settings](${SETTINGS_PATH}), expand this machine, check its setup, or run \`bb cua status --host ${hostId}\`.`,
+    ].join("\n\n");
   }
   if (status.health !== undefined && status.health !== null && status.health.overall === "degraded") {
     const policy = upstream !== undefined ? classifyUpstreamTool(upstream) : null;
@@ -755,7 +761,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const cachedStatus = statusCache.get(hostId);
         let rawTools: ReadonlyArray<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
-        if (cachedStatus?.endpoint?.mode === "on-demand" && cachedStatus.daemonRunning === false) {
+        if (cachedStatus?.endpoint?.mode === "on-demand" && cachedStatus.daemonRunning === false && cachedStatus.health?.overall === "standby") {
           rawTools = Object.entries(UPSTREAM_SCHEMAS).map(([name, schema]) => ({
             name,
             description: CATALOG_BY_NAME.get(`cua_${name}`)?.description ?? `${name} (bundled ${UPSTREAM_DRIVER_VERSION})`,
@@ -1013,6 +1019,9 @@ export default async function plugin(bb: BbPluginApi) {
         return primaryHostId();
       }
       try {
+        if (ctx.threadId !== undefined && explicitHost !== undefined) {
+          await targetHost();
+        }
         if (command === "status") {
           const status = await refreshStatus(await targetHost(), true);
           return { exitCode: 0, stdout: json ? JSON.stringify(status) : `${readinessLine(status)}\n${JSON.stringify(status, null, 2)}` };

@@ -444,6 +444,8 @@ export function createCuaHostEntry(deps: HostDependencies) {
   let connectedArgs: string | null = null;
   let connectedSocketPath: string | null = null;
   let connectedGeneration: string | null = null;
+  let connectedPid: number | null = null;
+  let connectedStartTimeTicks: string | null = null;
   let connectEpoch = 0;
   let externalDisconnectEpoch = 0;
   let ownedLease: OwnedRuntimeLease | null = null;
@@ -536,12 +538,21 @@ export function createCuaHostEntry(deps: HostDependencies) {
       .catch(() => undefined);
   }
 
-  function enqueueLeaseRelease(helperBin: string | null, expectedLease: OwnedRuntimeLease | null): Promise<void> {
-    if (helperBin === null || expectedLease === null) return Promise.resolve();
+  function enqueueLeaseRelease(helperBin: string | null, expectedLease?: OwnedRuntimeLease | null): Promise<void> {
+    if (helperBin === null) return Promise.resolve();
+    if (expectedLease === null) return Promise.resolve();
     return runSerializedRuntimeOp(async () => {
-      if (ownedLease?.leaseId !== expectedLease.leaseId) return;
-      ownedLease = null;
-      await releaseLeaseNow(helperBin, expectedLease);
+      if (expectedLease !== undefined) {
+        if (ownedLease?.leaseId !== expectedLease.leaseId) return;
+        ownedLease = null;
+        await releaseLeaseNow(helperBin, expectedLease);
+        return;
+      }
+      if (ownedLease !== null) {
+        const current = ownedLease;
+        ownedLease = null;
+        await releaseLeaseNow(helperBin, current);
+      }
     });
   }
 
@@ -674,6 +685,8 @@ export function createCuaHostEntry(deps: HostDependencies) {
     connectedArgs = null;
     connectedSocketPath = null;
     connectedGeneration = null;
+    connectedPid = null;
+    connectedStartTimeTicks = null;
     if (active === null) return false;
     intentionallyClosing.add(active);
     active.close(reason);
@@ -691,8 +704,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
     } catch {
       helperBin = null;
     }
-    const targetLease = options?.expectedLease !== undefined ? options.expectedLease : ownedLease;
-    const releasePromise = enqueueLeaseRelease(helperBin, targetLease);
+    const releasePromise = enqueueLeaseRelease(helperBin, options?.expectedLease);
     return { disconnected, releasePromise };
   }
 
@@ -789,14 +801,19 @@ export function createCuaHostEntry(deps: HostDependencies) {
           );
         }
         startTimeTicks = provenance.startTimeTicks ?? null;
-        if (
-          ownedLease !== null &&
-          ownedLease.pid === verifiedPid &&
-          ownedLease.generation === expectedGeneration &&
-          ownedLease.startTimeTicks !== null &&
-          startTimeTicks !== null &&
-          ownedLease.startTimeTicks !== startTimeTicks
-        ) {
+        const knownPidReuse =
+          (ownedLease !== null &&
+            ownedLease.pid === verifiedPid &&
+            ownedLease.generation === expectedGeneration &&
+            ownedLease.startTimeTicks !== null &&
+            startTimeTicks !== null &&
+            ownedLease.startTimeTicks !== startTimeTicks) ||
+          (connectedSocketPath === targetSocket &&
+            connectedPid === verifiedPid &&
+            connectedStartTimeTicks !== null &&
+            startTimeTicks !== null &&
+            connectedStartTimeTicks !== startTimeTicks);
+        if (knownPidReuse) {
           throw new Error(`Detected PID reuse on Cua Driver endpoint ${targetSocket} (pid ${String(verifiedPid)}).`);
         }
       }
@@ -875,7 +892,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
       const endpoint = safeEndpoint();
       const effectiveGrants = effectiveGrantsForEndpoint(endpoint, grants);
       const wanted = [...effectiveGrants].sort().join(",");
-      if (client !== null && !client.isClosed && connectedArgs === wanted && endpoint.mode !== "on-demand") {
+      if (client !== null && !client.isClosed && connectedArgs === wanted && endpoint.mode === "default") {
         armIdleTimer();
         return client;
       }
@@ -890,11 +907,12 @@ export function createCuaHostEntry(deps: HostDependencies) {
           );
         }
 
+        const prevOwnedLease = ownedLease;
         let targetSocket = endpoint.socketPath;
         let helperGeneration: string | null = null;
         let helperPid: number | null = null;
         if (endpoint.mode === "on-demand") {
-          const prevLeaseId = ownedLease?.leaseId ?? null;
+          const prevLeaseId = prevOwnedLease?.leaseId ?? null;
           const ensured = await runSerializedRuntimeOp(() =>
             ensureOnDemandLeaseLocked(endpoint, {
               allowOnDemandStart: options.allowOnDemandStart,
@@ -909,14 +927,23 @@ export function createCuaHostEntry(deps: HostDependencies) {
           helperPid = ensured.pid;
         }
 
-        const verified = await verifyAndEnsureEndpointIdentity(
-          binary,
-          endpoint,
-          effectiveGrants,
-          targetSocket,
-          helperPid,
-          helperGeneration,
-        );
+        let verified;
+        try {
+          verified = await verifyAndEnsureEndpointIdentity(
+            binary,
+            endpoint,
+            effectiveGrants,
+            targetSocket,
+            helperPid,
+            helperGeneration,
+          );
+        } catch (error) {
+          if (client !== null && !client.isClosed && endpoint.kind === "host-configured") {
+            closeClientState("endpoint verification failed", { internalRotate: true });
+            expectedEpoch = connectEpoch;
+          }
+          throw error;
+        }
         if (externalDisconnectEpoch !== entryExternalEpoch) {
           throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
         }
@@ -930,8 +957,10 @@ export function createCuaHostEntry(deps: HostDependencies) {
           !client.isClosed &&
           connectedArgs === wanted &&
           connectedSocketPath === targetSocket &&
-          connectedGeneration === targetGeneration
+          connectedGeneration === targetGeneration &&
+          connectedPid === verified.pid
         ) {
+          if (verified.startTimeTicks !== null) connectedStartTimeTicks = verified.startTimeTicks;
           if (activeCalls === 0) armIdleTimer();
           return client;
         }
@@ -939,26 +968,21 @@ export function createCuaHostEntry(deps: HostDependencies) {
         if (client !== null && !client.isClosed) {
           const prevSocketPath = connectedSocketPath;
           const prevGeneration = connectedGeneration;
+          closeClientState(
+            prevSocketPath !== targetSocket || prevGeneration !== targetGeneration
+              ? "driver endpoint or generation changed"
+              : "driver grants changed",
+            { internalRotate: true },
+          );
+          expectedEpoch = connectEpoch;
           if (
-            ownedLease !== null &&
-            (prevSocketPath !== targetSocket || prevGeneration !== targetGeneration)
+            prevOwnedLease !== null &&
+            endpoint.helperBin !== null &&
+            (prevOwnedLease.socketPath !== targetSocket ||
+              prevOwnedLease.generation !== targetGeneration ||
+              prevOwnedLease.leaseId !== ownedLease?.leaseId)
           ) {
-            const oldLeaseToRelease: OwnedRuntimeLease = {
-              leaseId: `${ownedLease.leaseId}-prev`,
-              ownerId: ownedLease.ownerId,
-              socketPath: prevSocketPath ?? ownedLease.socketPath,
-              pid: verified.pid ?? ownedLease.pid,
-              generation: prevGeneration ?? ownedLease.generation,
-              startTimeTicks: ownedLease.startTimeTicks,
-            };
-            closeClientState("driver endpoint or generation changed", { internalRotate: true });
-            expectedEpoch = connectEpoch;
-            if (endpoint.helperBin !== null && prevGeneration !== null) {
-              await runSerializedRuntimeOp(() => releaseLeaseNow(endpoint.helperBin!, oldLeaseToRelease));
-            }
-          } else {
-            closeClientState("driver grants changed", { internalRotate: true });
-            expectedEpoch = connectEpoch;
+            await runSerializedRuntimeOp(() => releaseLeaseNow(endpoint.helperBin!, prevOwnedLease));
           }
         }
 
@@ -977,6 +1001,8 @@ export function createCuaHostEntry(deps: HostDependencies) {
             connectedArgs = null;
             connectedSocketPath = null;
             connectedGeneration = null;
+            connectedPid = null;
+            connectedStartTimeTicks = null;
             void enqueueLeaseRelease(endpoint.helperBin, ownedLease);
             emitConnection?.(false, reason);
           }
@@ -1004,6 +1030,8 @@ export function createCuaHostEntry(deps: HostDependencies) {
         connectedArgs = wanted;
         connectedSocketPath = targetSocket;
         connectedGeneration = targetGeneration;
+        connectedPid = verified.pid;
+        connectedStartTimeTicks = verified.startTimeTicks;
         lease ??= context.experimental_retainWorker();
         if (activeCalls === 0) armIdleTimer();
         emitConnection?.(true, "connected");
@@ -1296,12 +1324,17 @@ export function createCuaHostEntry(deps: HostDependencies) {
     return installState;
   }
 
-  function acceptsSession(name: string): boolean {
-    const descriptor = tools.find((entry) => entry.name === name);
-    if (descriptor !== undefined) {
-      return schemaAcceptsSession(descriptor.inputSchema);
+  function preConnectAcceptsSession(name: string): boolean {
+    if (client !== null && !client.isClosed) {
+      return connectedAcceptsSession(name);
     }
     return upstreamSchemaAcceptsSession(name);
+  }
+
+  function connectedAcceptsSession(name: string): boolean {
+    const descriptor = tools.find((entry) => entry.name === name);
+    if (descriptor === undefined) return false;
+    return schemaAcceptsSession(descriptor.inputSchema);
   }
 
   return experimental_defineHostEntry({
@@ -1365,7 +1398,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
           if (typeof input.session !== "string" || input.session.trim().length === 0) {
             throw new Error(`Tool ${input.name} requires a plugin-owned scoped session.`);
           }
-          if (!acceptsSession(input.name)) {
+          if (!preConnectAcceptsSession(input.name)) {
             throw new Error(`Tool ${input.name} does not accept a scoped session in its schema.`);
           }
         }
@@ -1381,12 +1414,12 @@ export function createCuaHostEntry(deps: HostDependencies) {
           }
         }
         const active = await connect(context, input.grants, { allowOnDemandStart: input.name !== "end_session" });
-        if (policy.requiresScopedSession && !acceptsSession(input.name)) {
-          throw new Error(`Connected daemon schema for ${input.name} does not enforce a scoped session.`);
+        if (policy.requiresScopedSession && !connectedAcceptsSession(input.name)) {
+          throw new Error(`Connected daemon schema for ${input.name} omits required scoped session descriptor.`);
         }
         const args: Record<string, unknown> = { ...input.arguments };
         for (const managedKey of PLUGIN_MANAGED_ARGUMENTS) delete args[managedKey];
-        if (input.session !== undefined && acceptsSession(input.name)) {
+        if (input.session !== undefined && connectedAcceptsSession(input.name)) {
           args.session = input.session;
         }
         activeCalls += 1;

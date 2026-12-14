@@ -881,6 +881,8 @@ describe("cua-driver server", () => {
       ["call", "list_apps", "{}", "--host", "host_other"],
       ["status", "--host", "host_other"],
       ["tools", "--host", "host_other"],
+      ["policy", "codex", "native", "--host", "host_other"],
+      ["mode", "cua-everywhere", "--host", "host_other"],
     ]) {
       const res = await harness.behavior.runCli(argv, { threadId: "thr_1" });
       expect(res.exitCode, argv.join(" ")).toBe(1);
@@ -929,5 +931,52 @@ describe("cua-driver server", () => {
       hostId: "host_9",
       input: { name: "start_recording", arguments: { output_dir: "/tmp/rec" }, session: expect.stringMatching(/^bb-thr_1-/) },
     });
+
+    // Helper "unavailable" is NOT presented as idle standby in readinessLine or setupGuidance
+    const unavailHost = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_u", providerId: "claude-code" }), environmentId: "env_u" }) },
+        environments: { get: async () => ({ id: "env_u", hostId: "host_u" }) },
+        hosts: { list: async () => [{ id: "host_u", name: "vps-u", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        if (method === "status") {
+          return readyStatus({
+            platform: "linux",
+            version: "0.73.7",
+            daemonRunning: false,
+            ready: false,
+            permissions: null,
+            health: { overall: "unavailable", summary: "helper crashed" },
+            endpoint: {
+              kind: "host-configured",
+              mode: "on-demand",
+              socketPath: null,
+              generation: null,
+              supportsExistingProfileGrant: false,
+            },
+          });
+        }
+        return {};
+      },
+    });
+    await plugin(unavailHost.bb);
+    const cliStatus = await unavailHost.harness.behavior.runCli(["status"]);
+    expect(cliStatus.stdout).toContain("Computer Use is NOT ready");
+    expect(cliStatus.stdout).not.toContain("starts automatically");
+    const blockedCall = structured(
+      await unavailHost.harness.behavior.callAgentTool("cua_status", {}, { threadId: "thr_u" }),
+    );
+    expect(blockedCall.isError).toBe(false);
+    const blockedAction = structured(
+      await unavailHost.harness.behavior.callAgentTool("cua_click", { x: 1, y: 1 }, { threadId: "thr_u" }),
+    );
+    expect(blockedAction.isError).toBe(true);
+    expect(JSON.stringify(blockedAction)).toContain("unavailable");
   });
 });

@@ -1092,4 +1092,193 @@ describe("cua host entry", () => {
 
     await harness.experimental_dispose();
   });
+
+  it("re-verifies static endpoints on every call, releases exact lease on rotation, awaits delayed ensure on dispose, and requires live descriptor for scoped session tools", async () => {
+    // 1. Static endpoint detects subsequent PID reuse / UID change without dropping first call
+    const sockStatic = "/run/user/1002/bb-cua/static.sock";
+    let staticTicks = "100";
+    let staticUid = 1002;
+    const staticServer = fakeMcpServer([
+      { name: "list_apps", inputSchema: { type: "object", properties: {} } },
+      // Deliberately OMIT `start_recording` from live tools list to test fail-closed missing descriptor
+    ]);
+    const staticExec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === "ps") return { code: 0, stdout: `1002 5151 /home/d/.local/bin/cua-driver serve --socket ${sockStatic}\n`, stderr: "" };
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: `socket: ${sockStatic}\npid: 5151\n`, stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const staticHost = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_SOCKET: sockStatic },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec: staticExec,
+      server: staticServer,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: staticUid,
+        pid: 5151,
+        startTimeTicks: staticTicks,
+        socketPath,
+      }),
+    });
+    const staticHarness = experimental_createHostEntryHarness(staticHost.entry);
+    await staticHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    // Missing live descriptor on connected client fails closed even though bundled schema has session
+    await expect(
+      staticHarness.experimental_call("callTool", {
+        name: "start_recording",
+        arguments: { output_dir: "/tmp/rec" },
+        session: "bb-owned",
+        grants: [],
+      }),
+    ).rejects.toThrow(/does not accept a scoped session|omits required scoped session descriptor/i);
+    // Disconnected start where freshly connected daemon omits `start_recording` also fails closed post-connect
+    await staticHarness.experimental_call("disconnect", null);
+    await expect(
+      staticHarness.experimental_call("callTool", {
+        name: "start_recording",
+        arguments: { output_dir: "/tmp/rec" },
+        session: "bb-owned",
+        grants: [],
+      }),
+    ).rejects.toThrow(/omits required scoped session descriptor/i);
+    // Subsequent PID reuse on cached static client fails closed instead of hitting fast path
+    staticTicks = "200";
+    await expect(
+      staticHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+    ).rejects.toThrow(/PID reuse/i);
+    // Subsequent UID mismatch on cached static client fails closed
+    staticTicks = "100";
+    staticUid = 9999;
+    await expect(
+      staticHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] }),
+    ).rejects.toThrow(/owned by uid 9999/i);
+    await staticHarness.experimental_dispose();
+
+    // 2. On-demand rotation A/g1/123 -> B/g2/456 releases exact A/g1/123/leaseA identity, and dispose waits for pending ensure
+    const helperBin = "/usr/local/libexec/bb-cua-runtime";
+    const sockA = "/run/user/1002/bb-cua/a.sock";
+    const sockB = "/run/user/1002/bb-cua/b.sock";
+    let phase: "A" | "B" = "A";
+    let helperRunning = false;
+    let delayedEnsureGate: (() => void) | null = null;
+    const releasedCalls: Array<{ lease: string; gen: string; sock: string; pid: string }> = [];
+    const odExec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin) {
+        if (args[0] === "status") {
+          if (!helperRunning) return { code: 0, stdout: JSON.stringify({ active: false }), stderr: "" };
+          return {
+            code: 0,
+            stdout: JSON.stringify(
+              phase === "A"
+                ? { active: true, socketPath: sockA, pid: 123, generation: "g1", leaseId: "lease-A" }
+                : { active: true, socketPath: sockB, pid: 456, generation: "g2", leaseId: "lease-B" },
+            ),
+            stderr: "",
+          };
+        }
+        if (args[0] === "ensure") {
+          if (delayedEnsureGate !== null) {
+            await new Promise<void>((resolve) => {
+              const prev = delayedEnsureGate!;
+              delayedEnsureGate = () => {
+                prev();
+                resolve();
+              };
+            });
+          }
+          helperRunning = true;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ socketPath: sockA, pid: 123, generation: "g1", leaseId: "lease-A" }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "release") {
+          releasedCalls.push({
+            lease: args[args.indexOf("--lease") + 1] ?? "",
+            gen: args[args.indexOf("--generation") + 1] ?? "",
+            sock: args[args.indexOf("--socket") + 1] ?? "",
+            pid: args[args.indexOf("--pid") + 1] ?? "",
+          });
+          helperRunning = false;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+      }
+      if (command === "ps") {
+        const p = phase === "A" ? 123 : 456;
+        const s = phase === "A" ? sockA : sockB;
+        return { code: 0, stdout: `1002 ${p} /home/d/.local/bin/cua-driver serve --socket ${s}\n`, stderr: "" };
+      }
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) {
+        const p = phase === "A" ? 123 : 456;
+        const s = phase === "A" ? sockA : sockB;
+        return { code: 0, stdout: `socket: ${s}\npid: ${p}\n`, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const odServer = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
+    const odHost = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec: odExec,
+      server: odServer,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: phase === "A" ? 123 : 456,
+        startTimeTicks: phase === "A" ? "111" : "222",
+        socketPath,
+      }),
+    });
+    const odHarness = experimental_createHostEntryHarness(odHost.entry);
+    await odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    phase = "B";
+    await odHarness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    expect(releasedCalls).toContainEqual({ lease: "lease-A", gen: "g1", sock: sockA, pid: "123" });
+    await odHarness.experimental_dispose();
+
+    // 3. dispose() waits for delayed ensure and releases orphan before resolving
+    releasedCalls.length = 0;
+    helperRunning = false;
+    phase = "A";
+    const odHost2 = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d", BB_CUA_ENDPOINT_MODE: "on-demand", BB_CUA_RUNTIME_HELPER: helperBin },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec: odExec,
+      server: odServer,
+      inspectSocketOwner: async (socketPath): Promise<SocketOwnerProvenance> => ({
+        uid: 1002,
+        pid: 123,
+        startTimeTicks: "111",
+        socketPath,
+      }),
+    });
+    const odHarness2 = experimental_createHostEntryHarness(odHost2.entry);
+    delayedEnsureGate = () => {
+      delayedEnsureGate = null;
+    };
+    const pendingCall = odHarness2.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    await flush();
+    let disposeDone = false;
+    const disposePromise = odHarness2.experimental_dispose().then(() => {
+      disposeDone = true;
+    });
+    await flush();
+    expect(disposeDone).toBe(false);
+    delayedEnsureGate();
+    await disposePromise;
+    expect(disposeDone).toBe(true);
+    expect(helperRunning).toBe(false);
+    expect(releasedCalls).toContainEqual({ lease: "lease-A", gen: "g1", sock: sockA, pid: "123" });
+    await expect(pendingCall).rejects.toThrow(/disconnected/i);
+  });
 });
