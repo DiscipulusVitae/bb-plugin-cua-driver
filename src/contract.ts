@@ -50,7 +50,7 @@ export type DriverHealth = z.infer<typeof driverHealthSchema>;
 export const driverEndpointSchema = z
   .object({
     kind: z.enum(["default", "host-configured"]),
-    mode: z.enum(["default", "static", "on-demand"]),
+    mode: z.enum(["default", "static", "on-demand", "authorized-host"]),
     socketPath: z.string().nullable(),
     generation: z.string().nullable(),
     supportsExistingProfileGrant: z.boolean().optional(),
