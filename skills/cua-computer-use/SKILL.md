@@ -18,8 +18,10 @@ not prove the VPS browser owner is down. Honor approval prompts and never widen 
 a route work.
 
 - **BB CUA bridge (`cua_*`)**: use for the thread machine's authorized GUI task. On VPS, read
-  owner status from that host and re-attest owner PID, window ID, and generation; then check
-  `cua_status` and `cua_list_windows`. Attach to the exact existing-profile window with
+  owner status through the BB host-terminal route, not a sandbox-local shell, and re-attest owner
+  PID, window ID, and generation; then check `cua_status` and `cua_list_windows`. These readiness
+  checks do not prove an action succeeded; verify its postcondition. Attach to the exact
+  existing-profile window with
   `cua_browser_prepare({pid,window_id,strategy:{kind:'existing_profile'},delivery_mode:'background',allow_launch:false})`.
   Bind only the selected owned fixture tab, use its exact target/tab IDs, and stay background-only.
   After session expiry or owner handoff, attach and bind again with fresh state.
