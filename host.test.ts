@@ -231,12 +231,12 @@ describe("parsePermissions / mapContent", () => {
       parseDaemonGrants("1002 10 cua-driver serve --grant existing-profile\n1002 11 cua-driver serve\n", { uid: 1002, socketPath: null }),
     ).toBeNull();
 
-    // Windows Get-CimInstance grant parsing
+    // Windows Get-CimInstance grant parsing (quoted and unquoted paths with spaces)
     expect(
       parseWindowsDaemonGrants(
         JSON.stringify([
-          { ProcessId: 100, CommandLine: "C:\\Program Files\\cua-driver.exe serve --socket \\\\.\\pipe\\other --grant existing-profile" },
-          { ProcessId: 200, CommandLine: "C:\\Program Files\\cua-driver.exe serve --grant existing-profile" },
+          { ProcessId: 100, CommandLine: "\"C:\\Program Files\\Cua\\cua-driver.exe\" serve --socket \\\\.\\pipe\\other --grant existing-profile" },
+          { ProcessId: 200, CommandLine: "\"C:\\Program Files\\Cua Driver\\cua-driver.exe\" serve --grant existing-profile" },
         ]),
         { socketPath: null, pid: 200 },
       ),
@@ -547,6 +547,65 @@ describe("cua host entry", () => {
       ready: false,
       health: { overall: "unknown" },
     });
+    await harness.experimental_dispose();
+  });
+
+  it("cancels in-flight connect on explicit disconnect instead of retrying stale privileged grants", async () => {
+    const server = fakeMcpServer([{ name: "browser_prepare", inputSchema: { type: "object", properties: {} } }]);
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const calls: string[] = [];
+    stdin.on("data", (chunk: Buffer) => {
+      for (const line of String(chunk).split("\n")) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as { id?: number; method: string; params?: { name?: string } };
+        if (msg.method === "initialize") {
+          void initGate.then(() => {
+            stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18" } })}\n`);
+          });
+        } else if (msg.method === "tools/list") {
+          stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } })}\n`);
+        } else if (msg.method === "tools/call") {
+          calls.push(msg.params?.name ?? "");
+          stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [], isError: false } })}\n`);
+        }
+      }
+    });
+    const pausedChild: McpChild = {
+      stdin,
+      stdout,
+      stderr: null,
+      kill: vi.fn(() => true),
+      once: () => pausedChild,
+    };
+    let spawnCount = 0;
+    const { entry, daemonCommand } = deps({
+      server,
+      spawnMcp: vi.fn(() => {
+        spawnCount += 1;
+        return spawnCount === 1 ? pausedChild : server.child;
+      }),
+    });
+    daemonCommand.current = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver serve --grant existing-profile";
+    const harness = experimental_createHostEntryHarness(entry);
+
+    const pending = harness.experimental_call("callTool", {
+      name: "browser_prepare",
+      arguments: { strategy: { kind: "existing_profile" }, pid: 7, window_id: 3 },
+      grants: ["existing-profile"],
+    });
+    await flush();
+    await harness.experimental_call("disconnect", null);
+    releaseInit();
+
+    await expect(pending).rejects.toThrow(/disconnected|superseded/i);
+    expect(spawnCount).toBe(1);
+    expect(calls).toEqual([]);
+    expect(server.calls).toEqual([]);
     await harness.experimental_dispose();
   });
 

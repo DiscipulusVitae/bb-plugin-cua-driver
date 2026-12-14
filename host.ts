@@ -233,7 +233,7 @@ function parseProcessRows(psOutput: string): DaemonProcessEntry[] {
       pid = Number.parseInt(match[2]!, 10);
       command = match[3]!.trim();
     }
-    if (!/(?:^|[\s/\\])cua-driver(?:\.exe)?\s+serve(?:\s|$)/.test(command)) continue;
+    if (!/(?:^|[\s/\\"'])cua-driver(?:\.exe)?["']?\s+serve(?:\s|$)/i.test(command)) continue;
     const sockMatch = /--socket(?:=|\s+)(\S+)/.exec(command);
     rows.push({ uid, pid, command, socketArg: sockMatch?.[1] ?? null });
   }
@@ -250,7 +250,7 @@ export function parseWindowsDaemonGrants(stdout: string, filter?: DaemonGrantsFi
       const record = item as Record<string, unknown>;
       const pid = typeof record.ProcessId === "number" ? record.ProcessId : null;
       const command = typeof record.CommandLine === "string" ? record.CommandLine : "";
-      if (!/cua-driver(?:\.exe)?\s+serve(?:\s|$)/i.test(command)) continue;
+      if (!/(?:^|[\s/\\"'])cua-driver(?:\.exe)?["']?\s+serve(?:\s|$)/i.test(command)) continue;
       if (filter?.pid != null && pid !== filter.pid) continue;
       const sockMatch = /--socket(?:=|\s+)(\S+)/.exec(command);
       const sockArg = sockMatch?.[1] ?? null;
@@ -388,6 +388,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
   let connectedSocketPath: string | null = null;
   let connectedGeneration: string | null = null;
   let connectEpoch = 0;
+  let externalDisconnectEpoch = 0;
   let ownedRuntimeActive = false;
   let tools: CatalogTool[] = [];
   let lease: ExperimentalHostWorkerLease | null = null;
@@ -506,8 +507,9 @@ export function createCuaHostEntry(deps: HostDependencies) {
     idleTimer = setTimeout(() => disconnect("idle timeout"), idleDisconnectMs);
   }
 
-  function disconnect(reason: string): boolean {
+  function disconnect(reason: string, options?: { internalRotate?: boolean }): boolean {
     connectEpoch += 1;
+    if (!options?.internalRotate) externalDisconnectEpoch += 1;
     clearIdleTimer();
     const active = client;
     client = null;
@@ -609,7 +611,11 @@ export function createCuaHostEntry(deps: HostDependencies) {
     options: { allowOnDemandStart: boolean },
   ): Promise<McpStdioClient> {
     const wanted = [...grants].sort().join(",");
+    const entryExternalEpoch = externalDisconnectEpoch;
     for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (externalDisconnectEpoch !== entryExternalEpoch) {
+        throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
+      }
       const endpoint = safeEndpoint();
       let targetSocket = endpoint.socketPath;
       let helperGeneration: string | null = null;
@@ -639,10 +645,16 @@ export function createCuaHostEntry(deps: HostDependencies) {
       }
 
       const daemonPid = await ensureDaemonGrants(binary, grants, targetSocket, helperPid);
+      if (externalDisconnectEpoch !== entryExternalEpoch) {
+        throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
+      }
       const targetGeneration = computeGeneration(targetSocket, daemonPid, helperGeneration);
 
       if (connecting !== null) {
         await connecting.catch(() => undefined);
+        if (externalDisconnectEpoch !== entryExternalEpoch) {
+          throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
+        }
         continue;
       }
       if (
@@ -650,7 +662,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
         !client.isClosed &&
         (connectedArgs !== wanted || connectedSocketPath !== targetSocket || connectedGeneration !== targetGeneration)
       ) {
-        disconnect("driver endpoint, grants, or generation changed");
+        disconnect("driver endpoint, grants, or generation changed", { internalRotate: true });
       }
       if (client !== null && !client.isClosed) {
         armIdleTimer();
@@ -704,7 +716,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
       try {
         return await connecting;
       } catch (error) {
-        if (startEpoch !== connectEpoch && attempt < 3) continue;
+        if (externalDisconnectEpoch === entryExternalEpoch && startEpoch !== connectEpoch && attempt < 3) continue;
         throw error;
       } finally {
         connecting = null;

@@ -639,12 +639,31 @@ export default async function plugin(bb: BbPluginApi) {
     return refreshStatus(hostId, true, signal);
   }
 
+  async function ensureThreadProvider(threadId: string): Promise<void> {
+    if (providerByThread.has(threadId)) return;
+    const thread = await bb.sdk.threads.get({ threadId });
+    if (typeof thread.providerId === "string" && thread.providerId.length > 0) {
+      providerByThread.set(threadId, thread.providerId);
+      if (providerByThread.size > 4096) {
+        const oldest = providerByThread.keys().next().value;
+        if (oldest !== undefined) providerByThread.delete(oldest);
+      }
+    }
+    if (!hostByThread.has(threadId) && thread.environmentId !== null) {
+      const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId });
+      hostByThread.set(threadId, environment.hostId);
+    }
+  }
+
   async function callConfiguredDriver(
     hostId: string,
     name: string,
     args: Record<string, unknown>,
     options: { threadId?: string; signal?: AbortSignal; viaPassthrough?: boolean },
   ): Promise<ToolCallResult> {
+    if (options.threadId !== undefined) {
+      await ensureThreadProvider(options.threadId);
+    }
     const cleanArgs = stripManagedArguments(args);
     const denied = checkUpstreamAuthorization(name, cleanArgs, options);
     if (denied !== null) return failure(denied);

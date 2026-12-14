@@ -666,6 +666,41 @@ describe("cua-driver server", () => {
     expect(dispatched).toEqual([]);
   });
 
+  it("enforces per-provider policy in bb cua call even with explicit --host and cold provider cache", async () => {
+    const dispatched: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { mode: "prefer-native" },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_codex", providerId: "codex" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [{ id: "codex", displayName: "Codex", available: true }] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") return readyStatus();
+        if (method === "callTool") {
+          dispatched.push(input);
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+    // Disable codex via override while provider cache is completely cold
+    await harness.behavior.runCli(["policy", "codex", "off"]);
+
+    // Run `bb cua call list_apps --host host_9` under thr_codex context (cold cache + explicit --host)
+    const cliExplicitHost = await harness.behavior.runCli(
+      ["call", "list_apps", "{}", "--host", "host_9"],
+      { threadId: "thr_codex" },
+    );
+    expect(cliExplicitHost.exitCode).toBe(1);
+    expect(dispatched).toEqual([]);
+  });
+
   it("serves accurate 0.73.7 first-turn schemas including new safe browser tools and excludes unsafe tools", async () => {
     const { harness } = await load({ status: readyStatus({ platform: "linux", version: "0.73.7", ready: true, permissions: null }) });
     const config = await harness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
