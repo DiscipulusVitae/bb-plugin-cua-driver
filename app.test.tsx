@@ -408,4 +408,131 @@ describe("settings sections", () => {
     expect((await slot.findByRole("link", { name: "View Cua on GitHub" })).getAttribute("href")).toBe("https://github.com/trycua/cua");
     slot.lifecycle.unmount();
   });
+
+  it("shows Linux degraded runtime readiness as needing attention rather than Ready", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const section = app.settingsSections.find((candidate) => candidate.id === "driver-machines")!;
+    const degradedLinuxHost = {
+      id: "host_linux",
+      name: "vps-box",
+      status: "connected",
+      driver: {
+        platform: "linux",
+        installed: true,
+        binaryPath: "/home/d/.local/bin/cua-driver",
+        version: "0.73.7",
+        daemonRunning: true,
+        ready: false,
+        health: { overall: "degraded", summary: "Wayland display unreachable" },
+        permissions: null,
+        connected: false,
+        latestVersion: "0.73.7",
+        updateAvailable: false,
+        toolCount: null,
+        error: null,
+        checkedAt: "2026-12-14T00:00:00.000Z",
+      },
+      install: { running: false, ok: null, exitCode: null, step: null, tail: [], startedAt: null, finishedAt: null },
+    };
+    const slot = renderSlot(section, {}, {
+      rpc: { getState: () => ({ ...baseState, hosts: [degradedLinuxHost] }) },
+    });
+
+    const machine = await slot.findByRole("button", { name: /^vps-box setup, online, Setup needs attention/ });
+    expect(machine.textContent).toContain("Setup needs attention");
+    expect(await slot.findByText("Runtime readiness")).toBeTruthy();
+    expect(await slot.findByText("Action required")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
+
+  it("renders on-demand Linux standby without falsely flagging action required", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const section = app.settingsSections.find((candidate) => candidate.id === "driver-machines")!;
+    const onDemandHost = {
+      id: "host_linux_od",
+      name: "vps-od",
+      status: "connected",
+      driver: {
+        platform: "linux",
+        installed: true,
+        binaryPath: "/home/d/.local/bin/cua-driver",
+        version: "0.73.7",
+        daemonRunning: false,
+        ready: false,
+        health: { overall: "standby", summary: "On-demand CUA runtime is idle." },
+        endpoint: { kind: "host-configured", mode: "on-demand", socketPath: null, generation: null },
+        permissions: null,
+        connected: false,
+        latestVersion: "0.73.7",
+        updateAvailable: false,
+        toolCount: null,
+        error: null,
+        checkedAt: "2026-12-14T00:00:00.000Z",
+      },
+      install: { running: false, ok: null, exitCode: null, step: null, tail: [], startedAt: null, finishedAt: null },
+    };
+    const slot = renderSlot(section, {}, {
+      rpc: { getState: () => ({ ...baseState, hosts: [onDemandHost] }) },
+    });
+
+    const machine = await slot.findByRole("button", { name: /^vps-od setup, online, Ready/ });
+    fireEvent.click(machine);
+    expect(await slot.findByText("Automatic")).toBeTruthy();
+    expect(slot.queryByText("Runtime readiness")).toBeNull();
+    slot.lifecycle.unmount();
+
+    const unavailableHost = {
+      ...onDemandHost,
+      id: "host_linux_err",
+      name: "vps-err",
+      driver: {
+        ...onDemandHost.driver,
+        ready: false,
+        health: { overall: "unavailable", summary: "On-demand CUA runtime helper status failed." },
+      },
+    };
+    const slotErr = renderSlot(section, {}, {
+      rpc: { getState: () => ({ ...baseState, hosts: [unavailableHost] }) },
+    });
+    const errMachine = await slotErr.findByRole("button", { name: /^vps-err setup, online, Setup needs attention/ });
+    expect(errMachine.textContent).toContain("Setup needs attention");
+    expect(await slotErr.findByText("Runtime readiness")).toBeTruthy();
+    expect(await slotErr.findByText("Action required")).toBeTruthy();
+    slotErr.lifecycle.unmount();
+  });
+
+  it("does not display Ready on Linux when readiness has not been verified (null)", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const section = app.settingsSections.find((candidate) => candidate.id === "driver-machines")!;
+    const unknownLinuxHost = {
+      id: "host_linux_unk",
+      name: "vps-unk",
+      status: "connected",
+      driver: {
+        platform: "linux",
+        installed: true,
+        binaryPath: "/home/d/.local/bin/cua-driver",
+        version: "0.73.7",
+        daemonRunning: true,
+        ready: null,
+        health: null,
+        permissions: null,
+        connected: false,
+        latestVersion: "0.73.7",
+        updateAvailable: false,
+        toolCount: null,
+        error: null,
+        checkedAt: "2026-12-14T00:00:00.000Z",
+      },
+      install: { running: false, ok: null, exitCode: null, step: null, tail: [], startedAt: null, finishedAt: null },
+    };
+    const slot = renderSlot(section, {}, {
+      rpc: { getState: () => ({ ...baseState, hosts: [unknownLinuxHost] }) },
+    });
+
+    const machine = await slot.findByRole("button", { name: /^vps-unk setup, online, Setup needs attention/ });
+    expect(machine.textContent).toContain("Setup needs attention");
+    expect(await slot.findByText("Not checked")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
 });

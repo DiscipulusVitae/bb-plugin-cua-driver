@@ -1,5 +1,7 @@
 import { execFile, spawn } from "node:child_process";
-import { access, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { access, readdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { createInterface } from "node:readline";
@@ -12,19 +14,23 @@ import {
   hostContract,
   hostSignals,
   type CatalogTool,
+  type DriverEndpoint,
   type DriverGrant,
+  type DriverHealth,
   type DriverStatus,
   type InstallState,
   type ToolCallResult,
   type ToolContentPart,
 } from "./src/contract.js";
+import { PLUGIN_MANAGED_ARGUMENTS, classifyUpstreamTool, schemaAcceptsSession, upstreamSchemaAcceptsSession } from "./src/catalog.js";
 import { McpStdioClient, type McpChild, type McpContentPart } from "./src/mcp-client.js";
 
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 const BINARY_CACHE_MS = 60_000;
 const PROBE_TIMEOUT_MS = 8_000;
 const GRANT_TIMEOUT_MS = 120_000;
-const DAEMON_START_TIMEOUT_MS = 10_000;
+const DAEMON_START_TIMEOUT_MS = 22_000;
+const ON_DEMAND_RELEASE_TIMEOUT_MS = 12_000;
 const DEFAULT_IDLE_DISCONNECT_MS = 10 * 60_000;
 const STRUCTURED_TEXT_LIMIT = 200_000;
 const INSTALL_TAIL_LINES = 80;
@@ -46,10 +52,21 @@ export interface ProcessChild {
   once(event: "exit" | "error", listener: (...args: unknown[]) => void): this;
 }
 
+export interface SocketOwnerProvenance {
+  readonly uid: number;
+  readonly pid: number;
+  readonly startTimeTicks?: string | null;
+  readonly socketPath: string;
+}
+
 export interface HostDependencies {
   readonly platform: NodeJS.Platform;
   readonly env: NodeJS.ProcessEnv;
   readonly homeDir: string;
+  readonly uid?: number | null;
+  readonly hostOwnerId?: string;
+  readonly ownerPid?: number;
+  readonly ownerStartTicks?: string | null;
   readonly idleDisconnectMs?: number;
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -59,6 +76,84 @@ export interface HostDependencies {
   fetchText(url: string, signal: AbortSignal): Promise<string>;
   writeFile(path: string, content: string): Promise<void>;
   spawnProcess(command: string, args: readonly string[]): ProcessChild;
+  inspectSocketOwner?: (socketPath: string) => Promise<SocketOwnerProvenance | null>;
+}
+
+export interface ResolvedHostEndpoint {
+  readonly kind: DriverEndpoint["kind"];
+  readonly mode: DriverEndpoint["mode"];
+  readonly socketPath: string | null;
+  readonly helperBin: string | null;
+  readonly supportsExistingProfileGrant: boolean;
+}
+
+function safeAbsoluteEndpointPath(raw: string | undefined, platform: NodeJS.Platform): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[\0\r\n]/.test(trimmed)) return null;
+  if (platform === "win32") {
+    return /^(\\\\\.\\pipe\\|[A-Za-z]:\\)/.test(trimmed) ? trimmed : null;
+  }
+  return trimmed.startsWith("/") ? trimmed : null;
+}
+
+/**
+ * Host-owned endpoint resolution. Reads only host-worker environment configuration
+ * (never agent arguments or client RPC inputs) so `dhost`/macOS/Windows/GUI Linux
+ * remain default unless an explicit host socket or on-demand helper is configured.
+ */
+export function resolveHostEndpoint(
+  deps: Pick<HostDependencies, "platform" | "env">,
+): ResolvedHostEndpoint {
+  const modeRaw = deps.env.BB_CUA_ENDPOINT_MODE?.trim();
+  const rawSocket = deps.env.BB_CUA_SOCKET;
+  const rawHelper = deps.env.BB_CUA_RUNTIME_HELPER;
+  const socketPath = safeAbsoluteEndpointPath(rawSocket, deps.platform);
+  const helperBin = safeAbsoluteEndpointPath(rawHelper, deps.platform);
+  if (rawSocket !== undefined && rawSocket.trim().length > 0 && socketPath === null) {
+    throw new Error("BB_CUA_SOCKET must be an absolute socket or named-pipe path without control characters.");
+  }
+  if (rawHelper !== undefined && rawHelper.trim().length > 0 && helperBin === null) {
+    throw new Error("BB_CUA_RUNTIME_HELPER must be an absolute executable path without control characters.");
+  }
+  if (modeRaw === "on-demand") {
+    if (helperBin === null) {
+      throw new Error("BB_CUA_ENDPOINT_MODE=on-demand requires BB_CUA_RUNTIME_HELPER to be an absolute path.");
+    }
+    return {
+      kind: "host-configured",
+      mode: "on-demand",
+      socketPath,
+      helperBin,
+      supportsExistingProfileGrant: false,
+    };
+  }
+  if (socketPath !== null) {
+    return {
+      kind: "host-configured",
+      mode: "static",
+      socketPath,
+      helperBin: null,
+      supportsExistingProfileGrant: false,
+    };
+  }
+  return {
+    kind: "default",
+    mode: "default",
+    socketPath: null,
+    helperBin: null,
+    supportsExistingProfileGrant: true,
+  };
+}
+
+export function isExistingProfileAttach(toolName: string, args: Record<string, unknown>): boolean {
+  if (toolName !== "browser_prepare") return false;
+  const strategy = args.strategy;
+  return typeof strategy === "object" && strategy !== null && (strategy as { kind?: unknown }).kind === "existing_profile";
+}
+
+function effectiveGrantsForEndpoint(endpoint: ResolvedHostEndpoint, grants: readonly DriverGrant[]): DriverGrant[] {
+  return endpoint.supportsExistingProfileGrant ? [...grants] : grants.filter((grant) => grant !== "existing-profile");
 }
 
 interface InstallContext {
@@ -153,15 +248,152 @@ export function parseUpdateCheck(stdout: string): { latestVersion: string | null
   }
 }
 
+export interface DaemonProcessEntry {
+  readonly uid: number | null;
+  readonly pid: number | null;
+  readonly command: string;
+  readonly socketArg: string | null;
+}
+
+export interface DaemonGrantsFilter {
+  readonly socketPath?: string | null;
+  readonly uid?: number | null;
+  readonly pid?: number | null;
+  readonly strictIdentity?: boolean;
+}
+
+function parseProcessRows(psOutput: string): DaemonProcessEntry[] {
+  const rows: DaemonProcessEntry[] = [];
+  for (const rawLine of psOutput.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) continue;
+    let uid: number | null = null;
+    let pid: number | null = null;
+    let command = trimmed;
+    const match = /^(\d+)\s+(\d+)\s+(.+)$/.exec(trimmed);
+    if (match !== null) {
+      uid = Number.parseInt(match[1]!, 10);
+      pid = Number.parseInt(match[2]!, 10);
+      command = match[3]!.trim();
+    }
+    if (!/(?:^|[\s/\\"'])cua-driver(?:\.exe)?["']?\s+serve(?:\s|$)/i.test(command)) continue;
+    const sockMatch = /--socket(?:=|\s+)(\S+)/.exec(command);
+    rows.push({ uid, pid, command, socketArg: sockMatch?.[1] ?? null });
+  }
+  return rows;
+}
+
+export function parseWindowsDaemonGrants(stdout: string, filter?: DaemonGrantsFilter): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    const matching: Array<{ pid: number; command: string }> = [];
+    for (const item of entries) {
+      if (typeof item !== "object" || item === null) continue;
+      const record = item as Record<string, unknown>;
+      const pid = typeof record.ProcessId === "number" ? record.ProcessId : null;
+      const command = typeof record.CommandLine === "string" ? record.CommandLine : "";
+      if (!/(?:^|[\s/\\"'])cua-driver(?:\.exe)?["']?\s+serve(?:\s|$)/i.test(command)) continue;
+      if (filter?.pid != null && pid !== filter.pid) continue;
+      const sockMatch = /--socket(?:=|\s+)(\S+)/.exec(command);
+      const sockArg = sockMatch?.[1] ?? null;
+      if (filter?.socketPath !== undefined) {
+        if (filter.socketPath !== null && sockArg !== filter.socketPath) continue;
+        if (filter.socketPath === null && sockArg !== null) continue;
+      }
+      if (pid !== null) matching.push({ pid, command });
+    }
+    if (matching.length !== 1) return null;
+    return [...matching[0]!.command.matchAll(/--grant(?:=|\s+)(\S+)/g)].map((m) => m[1] ?? "").filter(Boolean).sort();
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Grants a running `cua-driver serve` daemon was started with, read from its
- * command line (`ps -axo command=`); null when no daemon is running. Grants
- * belong to the daemon: `cua-driver mcp --grant` is refused while one listens.
+ * Grants a running `cua-driver serve` daemon was started with, scoped by exact
+ * UID, PID, and endpoint socket; fails closed (null) on missing, foreign-UID,
+ * socket-mismatched, missing identity columns (strictIdentity), or ambiguous daemons.
  */
-export function parseDaemonGrants(psOutput: string): string[] | null {
-  const line = psOutput.split("\n").find((entry) => /cua-driver\s+serve(\s|$)/.test(entry));
-  if (line === undefined) return null;
+export function parseDaemonGrants(psOutput: string, filter?: DaemonGrantsFilter): string[] | null {
+  let rows = parseProcessRows(psOutput);
+  if (rows.length === 0) return null;
+  if (filter?.strictIdentity) {
+    if (filter.uid === undefined || filter.uid === null) return null;
+    if (rows.some((row) => row.uid === null || row.pid === null)) return null;
+  }
+  if (filter?.uid !== undefined && filter.uid !== null) {
+    const hasUidColumn = rows.some((row) => row.uid !== null);
+    if (hasUidColumn) rows = rows.filter((row) => row.uid === filter.uid);
+    else if (filter.strictIdentity) return null;
+  }
+  if (filter?.pid !== undefined && filter.pid !== null) {
+    const hasPidColumn = rows.some((row) => row.pid !== null);
+    if (hasPidColumn) rows = rows.filter((row) => row.pid === filter.pid);
+    else if (filter.strictIdentity) return null;
+  }
+  if (filter?.socketPath !== undefined) {
+    if (filter.socketPath !== null) {
+      rows = rows.filter((row) => row.socketArg === filter.socketPath);
+    } else {
+      rows = rows.filter((row) => row.socketArg === null);
+    }
+  }
+  if (rows.length !== 1) return null;
+  const line = rows[0]!.command;
   return [...line.matchAll(/--grant(?:=|\s+)(\S+)/g)].map((match) => match[1] ?? "").filter(Boolean).sort();
+}
+
+export function parseDaemonStatusMetadata(stdout: string): { pid: number | null; socket: string | null } {
+  const pidMatch = /^\s*pid:\s*(\d+)\s*$/m.exec(stdout);
+  const socketMatch = /^\s*socket:\s*(.+?)\s*$/m.exec(stdout);
+  return {
+    pid: pidMatch !== null ? Number.parseInt(pidMatch[1]!, 10) : null,
+    socket: socketMatch !== null ? socketMatch[1]!.trim() : null,
+  };
+}
+
+function checkStatusToBool(checks: ReadonlyArray<{ name: string; status: string }>, names: readonly string[]): boolean | null {
+  const found = checks.find((c) => names.includes(c.name));
+  if (found === undefined || found.status === "skip") return null;
+  if (found.status === "pass") return true;
+  if (found.status === "fail") return false;
+  return null;
+}
+
+/** Parses read-only `cua-driver call health_report` JSON output without guessing. */
+export function parseHealthReport(stdout: string): DriverHealth | null {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.overall !== "string") return null;
+    const rawChecks = Array.isArray(record.checks) ? record.checks : [];
+    const checks = rawChecks
+      .filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null && typeof (c as Record<string, unknown>).name === "string" && typeof (c as Record<string, unknown>).status === "string")
+      .map((c) => ({
+        name: String(c.name),
+        status: String(c.status),
+        ...(typeof c.message === "string" ? { message: c.message.slice(0, 240) } : {}),
+      }));
+    const failing = checks.filter((c) => c.status === "fail");
+    const summary =
+      failing.length > 0
+        ? failing.map((c) => c.message ?? `${c.name}: ${c.status}`).join("; ").slice(0, 400)
+        : record.overall === "ok"
+          ? "All driver health checks passed."
+          : `Driver health status: ${record.overall}`;
+    const accessibility = checkStatusToBool(checks, ["ax_capability", "tcc_accessibility"]);
+    const capture = checkStatusToBool(checks, ["screen_capture_capability", "tcc_screen_recording"]);
+    const input = checkStatusToBool(checks, ["wayland_backend", "x11_backend", "input_capability"]);
+    return {
+      overall: record.overall,
+      summary,
+      ...(checks.length > 0 ? { capabilities: { accessibility, capture, input }, checks } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function mapContent(parts: McpContentPart[], structured: unknown): ToolContentPart[] {
@@ -189,12 +421,70 @@ export function mapContent(parts: McpContentPart[], structured: unknown): ToolCo
   return mapped;
 }
 
+interface OwnedRuntimeLease {
+  readonly leaseId: string;
+  readonly ownerId: string;
+  readonly socketPath: string;
+  readonly pid: number;
+  readonly generation: string;
+  readonly startTimeTicks: string | null;
+}
+
+class NonRetryableHostError extends Error {}
+
+type HelperStatusResult =
+  | { readonly status: "idle" }
+  | { readonly status: "recoverable_orphan"; readonly summary: string }
+  | { readonly status: "busy"; readonly summary: string }
+  | {
+      readonly status: "active";
+      readonly ownerId: string;
+      readonly leaseId: string;
+      readonly socketPath: string;
+      readonly pid: number;
+      readonly generation: string;
+    }
+  | { readonly status: "error"; readonly summary: string };
+
+function readOwnProcStartTicksSync(platform: NodeJS.Platform): string | null {
+  if (platform !== "linux") return null;
+  try {
+    const raw = readFileSync("/proc/self/stat", "utf8");
+    const closeParen = raw.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const ticks = raw.slice(closeParen + 2).trim().split(/\s+/)[19];
+    return ticks !== undefined && /^\d+$/.test(ticks) ? ticks : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createCuaHostEntry(deps: HostDependencies) {
   const idleDisconnectMs = deps.idleDisconnectMs ?? DEFAULT_IDLE_DISCONNECT_MS;
+  const hostOwnerId = deps.hostOwnerId ?? `bb-host-${randomUUID()}`;
+  const hostOwnerPid = deps.ownerPid ?? process.pid;
+  const hostOwnerStartTicks =
+    deps.ownerStartTicks !== undefined
+      ? deps.ownerStartTicks
+      : hostOwnerPid === process.pid
+        ? readOwnProcStartTicksSync(deps.platform)
+        : null;
   let binaryCache: { path: string | null; at: number } | null = null;
   let client: McpStdioClient | null = null;
   let connecting: Promise<McpStdioClient> | null = null;
   let connectedArgs: string | null = null;
+  let connectedSocketPath: string | null = null;
+  let connectedGeneration: string | null = null;
+  let connectedPid: number | null = null;
+  let connectedStartTimeTicks: string | null = null;
+  let connectEpoch = 0;
+  let externalDisconnectEpoch = 0;
+  let ownedLease: OwnedRuntimeLease | null = null;
+  let lastReleaseError: string | null = null;
+  let leaseSeq = 0;
+  let runtimeOpQueue: Promise<unknown> = Promise.resolve();
+  let activeCalls = 0;
+  const intentionallyClosing = new WeakSet<McpStdioClient>();
   let tools: CatalogTool[] = [];
   let lease: ExperimentalHostWorkerLease | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -202,6 +492,291 @@ export function createCuaHostEntry(deps: HostDependencies) {
   let emitConnection: ((connected: boolean, reason: string) => void) | null = null;
   let emitInstall: ((state: InstallState) => void) | null = null;
   let installState: InstallState = { ...IDLE_INSTALL_STATE, tail: [] };
+
+  function currentUid(): number | null {
+    if (deps.uid !== undefined) return deps.uid;
+    return typeof process.getuid === "function" ? process.getuid() : null;
+  }
+
+  function safeEndpoint(): ResolvedHostEndpoint {
+    return resolveHostEndpoint(deps);
+  }
+
+  function runSerializedRuntimeOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = runtimeOpQueue.then(fn, fn);
+    runtimeOpQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  async function inspectHelperStatus(endpoint: ResolvedHostEndpoint): Promise<HelperStatusResult> {
+    if (endpoint.helperBin === null) {
+      return { status: "error", summary: "On-demand CUA endpoint has no runtime helper configured." };
+    }
+    const res = await deps.exec(endpoint.helperBin, ["status", "--owner", hostOwnerId], PROBE_TIMEOUT_MS).catch(
+      (error: unknown): ExecResult => ({ code: null, stdout: "", stderr: error instanceof Error ? error.message : String(error) }),
+    );
+    if (res.code !== 0) {
+      const detail = res.stderr.trim() || res.stdout.trim() || (res.code === null ? "exec failed" : `exit ${String(res.code)}`);
+      return { status: "error", summary: `On-demand CUA runtime helper status failed: ${detail}` };
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(res.stdout);
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        return { status: "error", summary: "On-demand CUA runtime helper status returned non-object JSON." };
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return { status: "error", summary: "On-demand CUA runtime helper status returned invalid JSON." };
+    }
+    if (typeof parsed.active !== "boolean") {
+      return { status: "error", summary: "On-demand CUA runtime helper status missing boolean active field." };
+    }
+    const rawState = typeof parsed.state === "string" ? parsed.state.trim() : null;
+    if (rawState === "error") {
+      const msg = typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error.trim() : "On-demand CUA runtime helper reported error.";
+      return { status: "error", summary: msg };
+    }
+    if (rawState === "recoverable_orphan") {
+      return {
+        status: "recoverable_orphan",
+        summary: "Previous CUA runtime owner exited; runtime will recover automatically on the next CUA tool call.",
+      };
+    }
+    if (rawState === "busy") {
+      const ownerLabel = typeof parsed.ownerId === "string" && parsed.ownerId.trim().length > 0 ? parsed.ownerId.trim() : "another owner";
+      return {
+        status: "busy",
+        summary: `On-demand CUA runtime is busy under ${ownerLabel}.`,
+      };
+    }
+    if (!parsed.active) {
+      return { status: "idle" };
+    }
+    const ownerId = typeof parsed.ownerId === "string" && parsed.ownerId.trim().length > 0 ? parsed.ownerId.trim() : null;
+    const socketPath = typeof parsed.socketPath === "string" ? safeAbsoluteEndpointPath(parsed.socketPath, deps.platform) : null;
+    const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
+    const generation = typeof parsed.generation === "string" && parsed.generation.trim().length > 0 ? parsed.generation.trim() : null;
+    const leaseId = typeof parsed.leaseId === "string" && parsed.leaseId.trim().length > 0 ? parsed.leaseId.trim() : null;
+    if (ownerId === null || leaseId === null || socketPath === null || pid === null || generation === null) {
+      return {
+        status: "error",
+        summary: "On-demand CUA runtime helper active status is missing mandatory ownerId, leaseId, socketPath, pid, or generation.",
+      };
+    }
+    if (ownerId !== hostOwnerId) {
+      return {
+        status: "busy",
+        summary: `On-demand CUA runtime active status belongs to a different owner (${ownerId}).`,
+      };
+    }
+    return { status: "active", ownerId, leaseId, socketPath, pid, generation };
+  }
+
+  async function releaseLeaseNow(helperBin: string, targetLease: OwnedRuntimeLease): Promise<void> {
+    let res: ExecResult;
+    try {
+      res = await deps.exec(
+        helperBin,
+        [
+          "release",
+          "--owner",
+          targetLease.ownerId,
+          "--lease",
+          targetLease.leaseId,
+          "--generation",
+          targetLease.generation,
+          "--socket",
+          targetLease.socketPath,
+          "--pid",
+          String(targetLease.pid),
+        ],
+        ON_DEMAND_RELEASE_TIMEOUT_MS,
+      );
+    } catch (error) {
+      const detail = `On-demand CUA runtime release exec failed (${targetLease.leaseId}): ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (res.code !== 0) {
+      const detail = `On-demand CUA runtime release failed (${targetLease.leaseId}): ${
+        res.stderr.trim() || res.stdout.trim() || (res.code === null ? "timed out or signal-killed" : `exit ${String(res.code)}`)
+      }`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    const trimmedStdout = res.stdout.trim();
+    if (trimmedStdout.length === 0) {
+      const detail = `On-demand CUA runtime release returned empty stdout (${targetLease.leaseId}); expected JSON confirmation.`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(trimmedStdout);
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        throw new Error("non-object JSON");
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      const detail = `On-demand CUA runtime release returned invalid non-JSON stdout (${targetLease.leaseId}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (parsed.released !== true) {
+      const detail = `On-demand CUA runtime release did not confirm released=true (${targetLease.leaseId}): ${
+        typeof parsed.error === "string" ? parsed.error : String(parsed.released)
+      }`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (typeof parsed.ownerId !== "string" || parsed.ownerId.trim() !== targetLease.ownerId) {
+      const detail = `On-demand CUA runtime release ownerId mismatch (expected ${targetLease.ownerId}, got ${String(parsed.ownerId)}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (typeof parsed.leaseId !== "string" || parsed.leaseId.trim() !== targetLease.leaseId) {
+      const detail = `On-demand CUA runtime release leaseId mismatch (expected ${targetLease.leaseId}, got ${String(parsed.leaseId)}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    if (typeof parsed.generation !== "string" || parsed.generation.trim() !== targetLease.generation) {
+      const detail = `On-demand CUA runtime release generation mismatch (expected ${targetLease.generation}, got ${String(parsed.generation)}).`;
+      lastReleaseError = detail;
+      throw new NonRetryableHostError(detail);
+    }
+    lastReleaseError = null;
+  }
+
+  function enqueueLeaseRelease(helperBin: string | null, expectedLease?: OwnedRuntimeLease | null): Promise<void> {
+    if (helperBin === null) return Promise.resolve();
+    if (expectedLease === null) return Promise.resolve();
+    return runSerializedRuntimeOp(async () => {
+      if (expectedLease !== undefined) {
+        if (ownedLease?.leaseId !== expectedLease.leaseId) return;
+        await releaseLeaseNow(helperBin, expectedLease);
+        ownedLease = null;
+        return;
+      }
+      if (ownedLease !== null) {
+        const current = ownedLease;
+        await releaseLeaseNow(helperBin, current);
+        ownedLease = null;
+      }
+    });
+  }
+
+  async function ensureOnDemandLeaseLocked(
+    endpoint: ResolvedHostEndpoint,
+    options: { allowOnDemandStart: boolean; entryExternalEpoch: number },
+  ): Promise<OwnedRuntimeLease> {
+    if (endpoint.helperBin === null) {
+      throw new NonRetryableHostError("On-demand CUA endpoint has no runtime helper configured.");
+    }
+    if (externalDisconnectEpoch !== options.entryExternalEpoch) {
+      throw new NonRetryableHostError("Cua Driver connection was disconnected or revoked while connecting.");
+    }
+    if (ownedLease !== null && lastReleaseError !== null) {
+      const pendingRelease = ownedLease;
+      await releaseLeaseNow(endpoint.helperBin, pendingRelease);
+      ownedLease = null;
+    }
+    const status = await inspectHelperStatus(endpoint);
+    if (status.status === "error" || status.status === "busy") {
+      throw new NonRetryableHostError(status.summary);
+    }
+    if (status.status === "active") {
+      if (ownedLease === null) {
+        throw new NonRetryableHostError(
+          `On-demand CUA helper reported active lease ${status.leaseId} without local host ownership; refusing guessed adoption.`,
+        );
+      }
+      if (
+        ownedLease.ownerId !== status.ownerId ||
+        ownedLease.leaseId !== status.leaseId ||
+        ownedLease.socketPath !== status.socketPath ||
+        ownedLease.pid !== status.pid ||
+        ownedLease.generation !== status.generation
+      ) {
+        const staleLease = ownedLease;
+        await releaseLeaseNow(endpoint.helperBin, staleLease).catch(() => undefined);
+        if (lastReleaseError === null) ownedLease = null;
+        throw new NonRetryableHostError(
+          `On-demand CUA lease mismatch (owned ${staleLease.leaseId}/${staleLease.generation}, active ${status.leaseId}/${status.generation}).`,
+        );
+      }
+      return ownedLease;
+    }
+    if (!options.allowOnDemandStart) {
+      throw new NonRetryableHostError("On-demand CUA runtime is currently idle; it will start on the first CUA tool action.");
+    }
+    leaseSeq += 1;
+    const candidateLeaseId = `${hostOwnerId}-L${String(leaseSeq)}`;
+    const ensureArgs = [
+      "ensure",
+      "--owner",
+      hostOwnerId,
+      "--lease",
+      candidateLeaseId,
+      "--owner-pid",
+      String(hostOwnerPid),
+      ...(hostOwnerStartTicks !== null ? ["--owner-start-ticks", hostOwnerStartTicks] : []),
+    ];
+    const res = await deps.exec(endpoint.helperBin, ensureArgs, DAEMON_START_TIMEOUT_MS);
+    if (res.code !== 0) {
+      throw new NonRetryableHostError(
+        `On-demand CUA runtime helper failed: ${res.stderr.trim() || res.stdout.trim() || String(res.code)}`,
+      );
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(res.stdout);
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        throw new Error("non-object JSON");
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      throw new NonRetryableHostError("On-demand CUA runtime helper returned invalid JSON.");
+    }
+    const resolvedSock = typeof parsed.socketPath === "string" ? safeAbsoluteEndpointPath(parsed.socketPath, deps.platform) : null;
+    const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
+    const generation = typeof parsed.generation === "string" && parsed.generation.trim().length > 0 ? parsed.generation.trim() : null;
+    const resolvedLeaseId = typeof parsed.leaseId === "string" && parsed.leaseId.trim().length > 0 ? parsed.leaseId.trim() : null;
+    const resolvedOwnerId = typeof parsed.ownerId === "string" && parsed.ownerId.trim().length > 0 ? parsed.ownerId.trim() : null;
+    if (resolvedSock === null || pid === null || generation === null || resolvedLeaseId === null || resolvedOwnerId === null) {
+      throw new NonRetryableHostError(
+        "On-demand CUA runtime helper ensure did not return mandatory ownerId, leaseId, socketPath, pid, and generation.",
+      );
+    }
+    if (resolvedOwnerId !== hostOwnerId || resolvedLeaseId !== candidateLeaseId) {
+      throw new NonRetryableHostError(
+        `On-demand CUA runtime helper ensure mismatched requested lease (expected ${hostOwnerId}/${candidateLeaseId}, got ${resolvedOwnerId}/${resolvedLeaseId}).`,
+      );
+    }
+    const minted: OwnedRuntimeLease = {
+      leaseId: resolvedLeaseId,
+      ownerId: resolvedOwnerId,
+      socketPath: resolvedSock,
+      pid,
+      generation,
+      startTimeTicks: null,
+    };
+    if (externalDisconnectEpoch !== options.entryExternalEpoch) {
+      await releaseLeaseNow(endpoint.helperBin, minted);
+      throw new NonRetryableHostError("Cua Driver connection was disconnected or revoked while connecting.");
+    }
+    lastReleaseError = null;
+    ownedLease = minted;
+    return minted;
+  }
+
+  function computeGeneration(socketPath: string | null, pid: number | null, helperGen: string | null): string | null {
+    if (helperGen !== null) return helperGen;
+    if (pid !== null) return `${socketPath ?? "default"}:${String(pid)}`;
+    return socketPath;
+  }
 
   async function resolveBinary(): Promise<string | null> {
     if (binaryCache !== null && deps.now() - binaryCache.at < BINARY_CACHE_MS) {
@@ -225,10 +800,15 @@ export function createCuaHostEntry(deps: HostDependencies) {
 
   function armIdleTimer(): void {
     clearIdleTimer();
-    idleTimer = setTimeout(() => disconnect("idle timeout"), idleDisconnectMs);
+    idleTimer = setTimeout(() => {
+      if (activeCalls > 0) return;
+      void disconnectAsync("idle timeout").catch(() => undefined);
+    }, idleDisconnectMs);
   }
 
-  function disconnect(reason: string): boolean {
+  function closeClientState(reason: string, options?: { internalRotate?: boolean }): boolean {
+    connectEpoch += 1;
+    if (!options?.internalRotate) externalDisconnectEpoch += 1;
     clearIdleTimer();
     const active = client;
     client = null;
@@ -236,26 +816,175 @@ export function createCuaHostEntry(deps: HostDependencies) {
     const activeLease = lease;
     lease = null;
     void activeLease?.dispose();
-    if (active === null) return false;
     connectedArgs = null;
+    connectedSocketPath = null;
+    connectedGeneration = null;
+    connectedPid = null;
+    connectedStartTimeTicks = null;
+    if (active === null) return false;
+    intentionallyClosing.add(active);
     active.close(reason);
     return true;
   }
 
+  function disconnect(reason: string, options?: { internalRotate?: boolean; expectedLease?: OwnedRuntimeLease | null }): {
+    disconnected: boolean;
+    releasePromise: Promise<void>;
+  } {
+    const disconnected = closeClientState(reason, options);
+    let helperBin: string | null = null;
+    try {
+      helperBin = safeEndpoint().helperBin;
+    } catch {
+      helperBin = null;
+    }
+    const releasePromise = enqueueLeaseRelease(helperBin, options?.expectedLease);
+    return { disconnected, releasePromise };
+  }
+
+  async function disconnectAsync(reason: string): Promise<boolean> {
+    const { disconnected, releasePromise } = disconnect(reason);
+    await releasePromise;
+    return disconnected;
+  }
+
+  async function readDaemonGrants(
+    socketPath: string | null,
+    uid: number | null,
+    pid: number | null,
+  ): Promise<string[] | null> {
+    if (deps.platform === "win32") {
+      const listing = await deps
+        .exec(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"name = 'cua-driver.exe'\" | Select-Object ProcessId, CommandLine | ConvertTo-Json",
+          ],
+          PROBE_TIMEOUT_MS,
+        )
+        .catch((): ExecResult => ({ code: null, stdout: "", stderr: "" }));
+      return listing.code === 0 ? parseWindowsDaemonGrants(listing.stdout, { socketPath, pid }) : null;
+    }
+    const listing = await deps.exec("ps", ["-axo", "uid=,pid=,command="], PROBE_TIMEOUT_MS);
+    return listing.code === 0 ? parseDaemonGrants(listing.stdout, { socketPath, uid, pid, strictIdentity: true }) : null;
+  }
+
   /**
-   * Makes sure the daemon carries every requested grant, restarting it with
-   * them on macOS. Never removes a grant: someone else may have started the
-   * daemon that way for another client.
+   * Verifies endpoint provenance (socket owner UID/PID/generation via kernel/helper status)
+   * and requested grants, failing closed on missing, foreign, stale, or mismatched daemons.
    */
-  async function ensureDaemonGrants(binary: string, grants: readonly DriverGrant[]): Promise<void> {
-    if (grants.length === 0) return;
-    const listing = await deps.exec("ps", ["-axo", "command="], PROBE_TIMEOUT_MS);
-    const current = listing.code === 0 ? parseDaemonGrants(listing.stdout) : null;
-    if (current !== null && grants.every((grant) => current.includes(grant))) return;
-    const flags = [...new Set([...(current ?? []), ...grants])].sort().flatMap((grant) => ["--grant", grant]);
+  async function verifyAndEnsureEndpointIdentity(
+    binary: string,
+    endpoint: ResolvedHostEndpoint,
+    grants: readonly DriverGrant[],
+    targetSocket: string | null,
+    expectedPid: number | null,
+    expectedGeneration: string | null,
+  ): Promise<{ pid: number | null; startTimeTicks: string | null }> {
+    const effectiveGrants = effectiveGrantsForEndpoint(endpoint, grants);
+    const socketArgs = targetSocket !== null ? ["--socket", targetSocket] : [];
+    const uid = currentUid();
+
+    if (endpoint.kind === "host-configured") {
+      if (targetSocket === null) {
+        throw new NonRetryableHostError("Host-configured Cua Driver endpoint is missing a resolved socket path.");
+      }
+      const status = await deps
+        .exec(binary, [...socketArgs, "status"], PROBE_TIMEOUT_MS)
+        .catch((): ExecResult => ({ code: null, stdout: "", stderr: "" }));
+      if (status.code !== 0) {
+        throw new NonRetryableHostError(`Configured Cua Driver endpoint (${targetSocket}) status check failed.`);
+      }
+      const meta = parseDaemonStatusMetadata(status.stdout);
+      if (meta.pid === null) {
+        throw new NonRetryableHostError(`Configured Cua Driver endpoint (${targetSocket}) did not report a valid daemon pid.`);
+      }
+      if (meta.socket !== null && meta.socket !== targetSocket) {
+        throw new NonRetryableHostError(
+          `Configured Cua Driver endpoint socket mismatch: expected ${targetSocket}, got ${meta.socket}.`,
+        );
+      }
+      if (expectedPid !== null && meta.pid !== expectedPid) {
+        throw new NonRetryableHostError(
+          `Configured Cua Driver endpoint PID mismatch: helper reported ${String(expectedPid)}, daemon status reported ${String(meta.pid)}.`,
+        );
+      }
+      const verifiedPid = expectedPid ?? meta.pid;
+
+      let startTimeTicks: string | null = null;
+      if (deps.platform === "linux" || deps.platform === "darwin") {
+        const provenance =
+          deps.inspectSocketOwner !== undefined ? await deps.inspectSocketOwner(targetSocket) : null;
+        if (provenance === null) {
+          throw new NonRetryableHostError(`Could not verify kernel socket ownership for Cua Driver endpoint ${targetSocket}.`);
+        }
+        if (provenance.socketPath !== targetSocket) {
+          throw new NonRetryableHostError(`Socket provenance mismatch: expected ${targetSocket}, got ${provenance.socketPath}.`);
+        }
+        if (uid !== null && provenance.uid !== uid) {
+          throw new NonRetryableHostError(
+            `Cua Driver socket ${targetSocket} is owned by uid ${String(provenance.uid)}, expected ${String(uid)}.`,
+          );
+        }
+        if (provenance.pid !== verifiedPid) {
+          throw new NonRetryableHostError(
+            `Cua Driver socket ${targetSocket} is owned by pid ${String(provenance.pid)}, expected ${String(verifiedPid)}.`,
+          );
+        }
+        startTimeTicks = provenance.startTimeTicks ?? null;
+        const knownPidReuse =
+          (ownedLease !== null &&
+            ownedLease.pid === verifiedPid &&
+            ownedLease.generation === expectedGeneration &&
+            ownedLease.startTimeTicks !== null &&
+            startTimeTicks !== null &&
+            ownedLease.startTimeTicks !== startTimeTicks) ||
+          (connectedSocketPath === targetSocket &&
+            connectedPid === verifiedPid &&
+            connectedStartTimeTicks !== null &&
+            startTimeTicks !== null &&
+            connectedStartTimeTicks !== startTimeTicks);
+        if (knownPidReuse) {
+          throw new NonRetryableHostError(`Detected PID reuse on Cua Driver endpoint ${targetSocket} (pid ${String(verifiedPid)}).`);
+        }
+      }
+
+      const current = await readDaemonGrants(targetSocket, uid, verifiedPid);
+      if (current === null) {
+        throw new NonRetryableHostError(`Could not verify process identity for Cua Driver endpoint ${targetSocket} (pid ${String(verifiedPid)}).`);
+      }
+      if (!endpoint.supportsExistingProfileGrant && current.includes("existing-profile")) {
+        throw new NonRetryableHostError(`Isolated Cua Driver endpoint ${targetSocket} unexpectedly carries the existing-profile grant.`);
+      }
+      if (!effectiveGrants.every((grant) => current.includes(grant))) {
+        throw new NonRetryableHostError(`Configured Cua Driver endpoint ${targetSocket} does not carry the requested grants.`);
+      }
+      return { pid: verifiedPid, startTimeTicks };
+    }
+
+    let pid = expectedPid;
+    if (pid === null) {
+      const status = await deps
+        .exec(binary, [...socketArgs, "status"], PROBE_TIMEOUT_MS)
+        .catch((): ExecResult => ({ code: null, stdout: "", stderr: "" }));
+      if (status.code === 0) {
+        pid = parseDaemonStatusMetadata(status.stdout).pid;
+      }
+    }
+    if (effectiveGrants.length === 0) return { pid, startTimeTicks: null };
+
+    const current = await readDaemonGrants(targetSocket, uid, pid);
+    if (current !== null && effectiveGrants.every((grant) => current.includes(grant))) {
+      return { pid, startTimeTicks: null };
+    }
+
+    const flags = [...new Set([...(current ?? []), ...effectiveGrants])].sort().flatMap((grant) => ["--grant", grant]);
     if (deps.platform !== "darwin") {
       throw new Error(
-        `Signed-in browser profiles need the Cua Driver service started with ${flags.join(" ")}. Run \`cua-driver stop\` and then \`cua-driver serve ${flags.join(" ")}\` on this machine.`,
+        `Signed-in browser profiles need the verified user-owned Cua Driver service started with ${flags.join(" ")}. Run \`cua-driver stop\` and then \`cua-driver serve ${flags.join(" ")}\` on this machine.`,
       );
     }
     if (current !== null) await deps.exec(binary, ["stop"], PROBE_TIMEOUT_MS);
@@ -264,82 +993,233 @@ export function createCuaHostEntry(deps: HostDependencies) {
     const deadline = deps.now() + DAEMON_START_TIMEOUT_MS;
     while (deps.now() < deadline) {
       const status = await deps.exec(binary, ["status"], PROBE_TIMEOUT_MS);
-      if (status.code === 0) return;
+      if (status.code === 0) {
+        const restartedPid = parseDaemonStatusMetadata(status.stdout).pid ?? pid;
+        const verified = await readDaemonGrants(targetSocket, uid, restartedPid);
+        if (verified !== null && effectiveGrants.every((grant) => verified.includes(grant))) {
+          return { pid: restartedPid, startTimeTicks: null };
+        }
+      }
       await deps.sleep(250);
     }
-    throw new Error(`The Cua Driver service did not come back after restarting it with ${flags.join(" ")}.`);
+    throw new Error(`The Cua Driver service did not come back with verified grants (${flags.join(" ")}).`);
   }
 
   async function connect(
     context: { experimental_retainWorker(): ExperimentalHostWorkerLease },
     grants: readonly DriverGrant[],
+    options: { allowOnDemandStart: boolean },
   ): Promise<McpStdioClient> {
-    const wanted = [...grants].sort().join(",");
-    // A newly required grant means restarting the daemon, which drops this connection.
-    if (client !== null && !client.isClosed && connectedArgs !== wanted && grants.length > 0) {
-      disconnect("driver grants changed");
-    }
-    if (client !== null && !client.isClosed) {
-      armIdleTimer();
-      return client;
-    }
-    if (connecting !== null) return connecting;
-    connecting = (async () => {
-      const binary = await resolveBinary();
-      if (binary === null) {
-        throw new Error(
-          "cua-driver is not installed on this machine. Install it from https://cua.ai/docs/how-to-guides/driver/install and run `cua-driver doctor`.",
-        );
+    const entryExternalEpoch = externalDisconnectEpoch;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (externalDisconnectEpoch !== entryExternalEpoch) {
+        throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
       }
-      await ensureDaemonGrants(binary, grants);
-      const child = deps.spawnMcp(binary, ["mcp"]);
-      const next = new McpStdioClient(child);
-      next.onClose((reason) => {
-        if (client === next) {
-          client = null;
-          tools = [];
-          clearIdleTimer();
-          const activeLease = lease;
-          lease = null;
-          void activeLease?.dispose();
-          emitConnection?.(false, reason);
+      if (connecting !== null) {
+        await connecting.catch(() => undefined);
+        if (externalDisconnectEpoch !== entryExternalEpoch) {
+          throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
         }
-      });
-      try {
-        await next.initialize("bb-plugin-cua-driver", PLUGIN_VERSION);
-        tools = await next.listTools();
-      } catch (error) {
-        const stderr = next.recentStderr;
-        next.close("initialize failed");
-        throw new Error(
-          `cua-driver mcp did not start: ${error instanceof Error ? error.message : String(error)}${
-            stderr.length > 0 ? `\n${stderr}` : ""
-          }`,
-        );
+        continue;
       }
-      client = next;
-      connectedArgs = wanted;
-      lease ??= context.experimental_retainWorker();
-      armIdleTimer();
-      emitConnection?.(true, "connected");
-      return next;
-    })();
-    try {
-      return await connecting;
-    } finally {
-      connecting = null;
+
+      const endpoint = safeEndpoint();
+      const effectiveGrants = effectiveGrantsForEndpoint(endpoint, grants);
+      const wanted = [...effectiveGrants].sort().join(",");
+      if (client !== null && !client.isClosed && connectedArgs === wanted && endpoint.mode === "default") {
+        armIdleTimer();
+        return client;
+      }
+
+      let expectedEpoch = connectEpoch;
+      let createdOnDemandLease: OwnedRuntimeLease | null = null;
+      const attemptPromise = (async () => {
+        const binary = await resolveBinary();
+        if (binary === null) {
+          throw new Error(
+            "cua-driver is not installed on this machine. Install it from https://cua.ai/docs/how-to-guides/driver/install and run `cua-driver doctor`.",
+          );
+        }
+
+        const prevOwnedLease = ownedLease;
+        let targetSocket = endpoint.socketPath;
+        let helperGeneration: string | null = null;
+        let helperPid: number | null = null;
+        if (endpoint.mode === "on-demand") {
+          const prevLeaseId = prevOwnedLease?.leaseId ?? null;
+          const ensured = await runSerializedRuntimeOp(() =>
+            ensureOnDemandLeaseLocked(endpoint, {
+              allowOnDemandStart: options.allowOnDemandStart,
+              entryExternalEpoch,
+            }),
+          );
+          if (ensured.leaseId !== prevLeaseId) {
+            createdOnDemandLease = ensured;
+          }
+          targetSocket = ensured.socketPath;
+          helperGeneration = ensured.generation;
+          helperPid = ensured.pid;
+        }
+
+        let verified;
+        try {
+          verified = await verifyAndEnsureEndpointIdentity(
+            binary,
+            endpoint,
+            effectiveGrants,
+            targetSocket,
+            helperPid,
+            helperGeneration,
+          );
+        } catch (error) {
+          if (client !== null && !client.isClosed && endpoint.kind === "host-configured") {
+            closeClientState("endpoint verification failed", { internalRotate: true });
+            expectedEpoch = connectEpoch;
+          }
+          throw error;
+        }
+        if (externalDisconnectEpoch !== entryExternalEpoch) {
+          throw new Error("Cua Driver connection was disconnected or revoked while connecting.");
+        }
+        if (ownedLease !== null && verified.startTimeTicks !== null && ownedLease.startTimeTicks === null) {
+          ownedLease = { ...ownedLease, startTimeTicks: verified.startTimeTicks };
+        }
+        const targetGeneration = computeGeneration(targetSocket, verified.pid, helperGeneration);
+
+        if (
+          client !== null &&
+          !client.isClosed &&
+          connectedArgs === wanted &&
+          connectedSocketPath === targetSocket &&
+          connectedGeneration === targetGeneration &&
+          connectedPid === verified.pid
+        ) {
+          if (verified.startTimeTicks !== null) connectedStartTimeTicks = verified.startTimeTicks;
+          if (activeCalls === 0) armIdleTimer();
+          return client;
+        }
+
+        if (client !== null && !client.isClosed) {
+          const prevSocketPath = connectedSocketPath;
+          const prevGeneration = connectedGeneration;
+          closeClientState(
+            prevSocketPath !== targetSocket || prevGeneration !== targetGeneration
+              ? "driver endpoint or generation changed"
+              : "driver grants changed",
+            { internalRotate: true },
+          );
+          expectedEpoch = connectEpoch;
+          if (
+            prevOwnedLease !== null &&
+            endpoint.helperBin !== null &&
+            (prevOwnedLease.socketPath !== targetSocket ||
+              prevOwnedLease.generation !== targetGeneration ||
+              prevOwnedLease.leaseId !== ownedLease?.leaseId)
+          ) {
+            await runSerializedRuntimeOp(() => releaseLeaseNow(endpoint.helperBin!, prevOwnedLease));
+          }
+        }
+
+        const mcpArgs = targetSocket !== null ? ["mcp", "--socket", targetSocket] : ["mcp"];
+        const child = deps.spawnMcp(binary, mcpArgs);
+        const next = new McpStdioClient(child);
+        next.onClose((reason) => {
+          if (intentionallyClosing.has(next)) return;
+          if (client === next) {
+            client = null;
+            tools = [];
+            clearIdleTimer();
+            const activeLease = lease;
+            lease = null;
+            void activeLease?.dispose();
+            connectedArgs = null;
+            connectedSocketPath = null;
+            connectedGeneration = null;
+            connectedPid = null;
+            connectedStartTimeTicks = null;
+            void enqueueLeaseRelease(endpoint.helperBin, ownedLease).catch(() => undefined);
+            emitConnection?.(false, reason);
+          }
+        });
+        try {
+          await next.initialize("bb-plugin-cua-driver", PLUGIN_VERSION);
+          const listed = await next.listTools();
+          if (expectedEpoch !== connectEpoch || externalDisconnectEpoch !== entryExternalEpoch || client !== null) {
+            intentionallyClosing.add(next);
+            next.close("superseded during initialization");
+            throw new Error("Cua Driver connection was superseded during initialization.");
+          }
+          tools = listed;
+        } catch (error) {
+          const stderr = next.recentStderr;
+          intentionallyClosing.add(next);
+          next.close("initialize failed");
+          throw new Error(
+            `cua-driver mcp did not start: ${error instanceof Error ? error.message : String(error)}${
+              stderr.length > 0 ? `\n${stderr}` : ""
+            }`,
+          );
+        }
+        client = next;
+        connectedArgs = wanted;
+        connectedSocketPath = targetSocket;
+        connectedGeneration = targetGeneration;
+        connectedPid = verified.pid;
+        connectedStartTimeTicks = verified.startTimeTicks;
+        lease ??= context.experimental_retainWorker();
+        if (activeCalls === 0) armIdleTimer();
+        emitConnection?.(true, "connected");
+        return next;
+      })();
+
+      connecting = attemptPromise;
+      try {
+        return await attemptPromise;
+      } catch (error) {
+        if (createdOnDemandLease !== null) {
+          try {
+            await enqueueLeaseRelease(endpoint.helperBin, createdOnDemandLease);
+          } catch (releaseErr) {
+            const msg = error instanceof Error ? error.message : String(error);
+            const relMsg = releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+            throw new NonRetryableHostError(`${msg}; runtime cleanup failed: ${relMsg}`);
+          }
+        }
+        if (error instanceof NonRetryableHostError) throw error;
+        if (externalDisconnectEpoch === entryExternalEpoch && expectedEpoch !== connectEpoch && attempt < 3) continue;
+        throw error;
+      } finally {
+        if (connecting === attemptPromise) connecting = null;
+      }
     }
+    throw new Error("Cua Driver connection could not stabilize after concurrent changes.");
   }
 
   function bindLifecycle(signal: AbortSignal): void {
     if (lifecycleBound) return;
     lifecycleBound = true;
-    signal.addEventListener("abort", () => disconnect("worker disposed"), { once: true });
+    signal.addEventListener("abort", () => {
+      void disconnectAsync("worker disposed").catch(() => undefined);
+    }, { once: true });
   }
 
   async function probeStatus(probeDaemon: boolean): Promise<DriverStatus> {
     const platform = normalizePlatform(deps.platform);
     const checkedAt = new Date(deps.now()).toISOString();
+    let endpoint: ResolvedHostEndpoint = {
+      kind: "default",
+      mode: "default",
+      socketPath: null,
+      helperBin: null,
+      supportsExistingProfileGrant: true,
+    };
+    let endpointConfigError: string | null = null;
+    try {
+      endpoint = safeEndpoint();
+    } catch (error) {
+      endpointConfigError = error instanceof Error ? error.message : String(error);
+    }
+
     const binary = await resolveBinary();
     const base: DriverStatus = {
       platform,
@@ -347,16 +1227,31 @@ export function createCuaHostEntry(deps: HostDependencies) {
       binaryPath: binary,
       version: null,
       daemonRunning: null,
+      ready: null,
+      health: null,
+      endpoint:
+        endpoint.kind === "host-configured"
+          ? {
+              kind: endpoint.kind,
+              mode: endpoint.mode,
+              socketPath: connectedSocketPath ?? endpoint.socketPath,
+              generation: connectedGeneration,
+              supportsExistingProfileGrant: endpoint.supportsExistingProfileGrant,
+            }
+          : null,
       permissions: null,
       connected: client !== null && !client.isClosed,
       latestVersion: null,
       updateAvailable: null,
       toolCount: tools.length > 0 ? tools.length : null,
-      error: null,
+      error: endpointConfigError,
       checkedAt,
     };
-    if (binary === null) return base;
-    const errors: string[] = [];
+    if (binary === null) {
+      base.ready = false;
+      return base;
+    }
+    const errors: string[] = endpointConfigError !== null ? [endpointConfigError] : [];
     const version = await deps.exec(binary, ["--version"], PROBE_TIMEOUT_MS).catch(
       (error: unknown): ExecResult => ({
         code: null,
@@ -369,11 +1264,87 @@ export function createCuaHostEntry(deps: HostDependencies) {
     } else {
       errors.push(`--version failed: ${version.stderr.trim() || String(version.code)}`);
     }
-    if (probeDaemon) {
-      const status = await deps.exec(binary, ["status"], PROBE_TIMEOUT_MS).catch(
-        (): ExecResult => ({ code: null, stdout: "", stderr: "" }),
-      );
-      base.daemonRunning = status.code === 0;
+    if (probeDaemon && endpointConfigError === null) {
+      let targetSocket = endpoint.socketPath;
+      let helperGen: string | null = null;
+      let helperPid: number | null = null;
+      let helperStatus: HelperStatusResult | null = null;
+      if (endpoint.mode === "on-demand") {
+        helperStatus = await inspectHelperStatus(endpoint);
+        if (helperStatus.status === "active") {
+          targetSocket = helperStatus.socketPath;
+          helperGen = helperStatus.generation;
+          helperPid = helperStatus.pid;
+        }
+      }
+
+      if (helperStatus?.status === "error" || helperStatus?.status === "busy") {
+        base.daemonRunning = helperStatus.status === "busy";
+        base.ready = false;
+        base.health = {
+          overall: "unavailable",
+          summary: helperStatus.summary,
+        };
+        errors.push(helperStatus.summary);
+      } else if (helperStatus?.status === "idle" || helperStatus?.status === "recoverable_orphan") {
+        base.daemonRunning = false;
+        base.ready = false;
+        if (lastReleaseError !== null) {
+          base.health = {
+            overall: "unavailable",
+            summary: lastReleaseError,
+          };
+          errors.push(lastReleaseError);
+        } else {
+          base.health = {
+            overall: "standby",
+            summary:
+              helperStatus.status === "recoverable_orphan"
+                ? helperStatus.summary
+                : "On-demand CUA runtime is idle (starts on first CUA tool call).",
+          };
+        }
+      } else {
+        const socketArgs = targetSocket !== null ? ["--socket", targetSocket] : [];
+        const status = await deps.exec(binary, [...socketArgs, "status"], PROBE_TIMEOUT_MS).catch(
+          (): ExecResult => ({ code: null, stdout: "", stderr: "" }),
+        );
+        base.daemonRunning = status.code === 0;
+        const meta = status.code === 0 ? parseDaemonStatusMetadata(status.stdout) : { pid: null, socket: null };
+        const effectiveSocket = targetSocket ?? meta.socket;
+        const generation = computeGeneration(effectiveSocket, helperPid ?? meta.pid, helperGen);
+        if (base.endpoint !== null && base.endpoint !== undefined) {
+          base.endpoint = {
+            ...base.endpoint,
+            socketPath: effectiveSocket,
+            generation,
+            supportsExistingProfileGrant: endpoint.supportsExistingProfileGrant,
+          };
+        }
+
+        if (platform === "linux") {
+          if (base.daemonRunning) {
+            const hr = await deps.exec(binary, [...socketArgs, "call", "health_report"], PROBE_TIMEOUT_MS).catch(
+              (): ExecResult => ({ code: null, stdout: "", stderr: "" }),
+            );
+            if (hr.code === 0) {
+              base.health = parseHealthReport(hr.stdout);
+              if (base.health !== null) base.ready = base.health.overall === "ok";
+            }
+            if (base.health === null) {
+              base.ready = false;
+              base.health = {
+                overall: "unknown",
+                summary: "Health report probe failed or is unavailable on this daemon.",
+              };
+            }
+          } else {
+            base.ready = false;
+            base.health = { overall: "stopped", summary: "Cua Driver daemon is not running." };
+          }
+        }
+      }
+
       // cua-driver caches this answer on disk for 20 hours, so probing often is cheap.
       const update = await deps.exec(binary, ["check-update", "--json"], PROBE_TIMEOUT_MS).catch(
         (): ExecResult => ({ code: null, stdout: "", stderr: "" }),
@@ -388,6 +1359,19 @@ export function createCuaHostEntry(deps: HostDependencies) {
         permissions.code === 0
           ? parsePermissions(permissions.stdout)
           : { accessibility: null, screenRecording: null };
+      if (probeDaemon) {
+        base.ready =
+          base.daemonRunning === true &&
+          base.permissions?.accessibility === true &&
+          base.permissions?.screenRecording === true;
+      }
+    } else if (platform === "win32" && probeDaemon) {
+      base.ready = base.daemonRunning;
+    }
+    if (lastReleaseError !== null) {
+      if (!errors.includes(lastReleaseError)) errors.push(lastReleaseError);
+      base.ready = false;
+      base.health = { overall: "unavailable", summary: lastReleaseError };
     }
     base.error = errors.length > 0 ? errors.join("; ") : null;
     return base;
@@ -427,7 +1411,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
       const existing = await resolveBinary();
       if (existing !== null) {
         // Updating in place: release the old binary before the installer replaces it.
-        disconnect("updating cua-driver");
+        await disconnectAsync("updating cua-driver");
         await runStep(existing, ["stop"], "stop-service").catch(() => null);
       }
       const url = isWindows ? INSTALL_SCRIPT_URLS.windows : INSTALL_SCRIPT_URLS.posix;
@@ -497,11 +1481,17 @@ export function createCuaHostEntry(deps: HostDependencies) {
     return installState;
   }
 
-  function acceptsSession(name: string): boolean {
+  function preConnectAcceptsSession(name: string): boolean {
+    if (client !== null && !client.isClosed) {
+      return connectedAcceptsSession(name);
+    }
+    return upstreamSchemaAcceptsSession(name);
+  }
+
+  function connectedAcceptsSession(name: string): boolean {
     const descriptor = tools.find((entry) => entry.name === name);
-    if (descriptor === undefined) return true;
-    const properties = descriptor.inputSchema.properties;
-    return typeof properties === "object" && properties !== null && "session" in properties;
+    if (descriptor === undefined) return false;
+    return schemaAcceptsSession(descriptor.inputSchema);
   }
 
   return experimental_defineHostEntry({
@@ -545,7 +1535,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
         emitConnection ??= (connected, reason) => {
           void context.experimental_emitSignal("connectionChanged", { connected, reason });
         };
-        await connect(context, input.grants);
+        await connect(context, input.grants, { allowOnDemandStart: false });
         return { tools };
       },
       async callTool(input, context): Promise<ToolCallResult> {
@@ -553,32 +1543,187 @@ export function createCuaHostEntry(deps: HostDependencies) {
         emitConnection ??= (connected, reason) => {
           void context.experimental_emitSignal("connectionChanged", { connected, reason });
         };
-        const active = await connect(context, input.grants);
+        const policy = classifyUpstreamTool(input.name);
+        if (policy === null || policy.group === "denied") {
+          throw new Error(`Tool ${input.name} is blocked by Computer Use security policy.`);
+        }
+        const endpoint = safeEndpoint();
+        if (!endpoint.supportsExistingProfileGrant && isExistingProfileAttach(input.name, input.arguments)) {
+          throw new Error(`Tool ${input.name} with strategy existing_profile is blocked on isolated host-configured endpoints.`);
+        }
+        if (policy.requiresScopedSession) {
+          if (typeof input.session !== "string" || input.session.trim().length === 0) {
+            throw new Error(`Tool ${input.name} requires a plugin-owned scoped session.`);
+          }
+          if (!preConnectAcceptsSession(input.name)) {
+            throw new Error(`Tool ${input.name} does not accept a scoped session in its schema.`);
+          }
+        }
+        if (input.name === "end_session" && (client === null || client.isClosed)) {
+          if (endpoint.mode === "on-demand") {
+            const currentHelper = await inspectHelperStatus(endpoint);
+            if (currentHelper.status === "idle" || currentHelper.status === "recoverable_orphan") {
+              return { content: [{ type: "text", text: "session already ended (on-demand runtime idle)" }], isError: false };
+            }
+            if (currentHelper.status === "error" || currentHelper.status === "busy") {
+              throw new NonRetryableHostError(currentHelper.summary);
+            }
+          }
+        }
+        const active = await connect(context, input.grants, { allowOnDemandStart: input.name !== "end_session" });
+        if (policy.requiresScopedSession && !connectedAcceptsSession(input.name)) {
+          throw new Error(`Connected daemon schema for ${input.name} omits required scoped session descriptor.`);
+        }
         const args: Record<string, unknown> = { ...input.arguments };
-        if (input.session !== undefined && acceptsSession(input.name) && !("session" in args)) {
+        for (const managedKey of PLUGIN_MANAGED_ARGUMENTS) delete args[managedKey];
+        if (input.session !== undefined && connectedAcceptsSession(input.name)) {
           args.session = input.session;
         }
-        const result = await active.callTool(input.name, args, context.signal);
-        armIdleTimer();
+        activeCalls += 1;
+        clearIdleTimer();
+        let result;
+        try {
+          result = await active.callTool(input.name, args, context.signal);
+        } finally {
+          activeCalls -= 1;
+          if (activeCalls === 0 && client !== null && !client.isClosed) armIdleTimer();
+        }
         return {
           content: mapContent(result.content, result.structuredContent),
           isError: result.isError,
           ...(result.structuredContent !== null ? { structured: result.structuredContent } : {}),
         };
       },
-      disconnect() {
-        return { disconnected: disconnect("disconnect requested") };
+      async disconnect() {
+        return { disconnected: await disconnectAsync("disconnect requested") };
       },
     },
-    dispose() {
-      disconnect("host entry disposed");
+    async dispose() {
+      await disconnectAsync("host entry disposed");
     },
   });
 }
 
+async function defaultInspectSocketOwner(socketPath: string): Promise<SocketOwnerProvenance | null> {
+  if (process.platform === "linux") {
+    let sockStat;
+    try {
+      sockStat = await stat(socketPath);
+    } catch {
+      return null;
+    }
+    if (!sockStat.isSocket()) return null;
+    let unixText: string;
+    try {
+      unixText = await readFile("/proc/net/unix", "utf8");
+    } catch {
+      return null;
+    }
+    const listeningInodes = new Set<string>();
+    for (const rawLine of unixText.split("\n").slice(1)) {
+      const cols = rawLine.trim().split(/\s+/);
+      // /proc/net/unix: Num RefCount Protocol Flags Type St Inode [Path]
+      if (cols.length < 8) continue;
+      const flags = cols[3];
+      const st = cols[5];
+      const inode = cols[6];
+      const path = cols.slice(7).join(" ");
+      if (path === socketPath && flags === "00010000" && st === "01" && inode !== undefined && /^\d+$/.test(inode)) {
+        listeningInodes.add(inode);
+      }
+    }
+    if (listeningInodes.size !== 1) return null;
+    const [targetInode] = listeningInodes;
+    const targetLink = `socket:[${targetInode!}]`;
+    let procEntries: string[];
+    try {
+      procEntries = await readdir("/proc");
+    } catch {
+      return null;
+    }
+    const matches: SocketOwnerProvenance[] = [];
+    for (const entry of procEntries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number.parseInt(entry, 10);
+      let procStat;
+      try {
+        procStat = await stat(`/proc/${entry}`);
+      } catch {
+        continue;
+      }
+      if (procStat.uid !== sockStat.uid) continue;
+      let fds: string[];
+      try {
+        fds = await readdir(`/proc/${entry}/fd`);
+      } catch {
+        continue;
+      }
+      let ownsSocket = false;
+      for (const fd of fds) {
+        try {
+          if ((await readlink(`/proc/${entry}/fd/${fd}`)) === targetLink) {
+            ownsSocket = true;
+            break;
+          }
+        } catch {
+          // fd closed concurrently
+        }
+      }
+      if (!ownsSocket) continue;
+      let startTimeTicks: string | null = null;
+      try {
+        const statText = await readFile(`/proc/${entry}/stat`, "utf8");
+        const closeParen = statText.lastIndexOf(")");
+        if (closeParen >= 0) {
+          const fields = statText.slice(closeParen + 2).trim().split(/\s+/);
+          startTimeTicks = fields[19] ?? null;
+        }
+      } catch {
+        return null;
+      }
+      let effectiveUid = sockStat.uid;
+      try {
+        const statusText = await readFile(`/proc/${entry}/status`, "utf8");
+        const uidMatch = /^Uid:\s+(\d+)\s+(\d+)/m.exec(statusText);
+        if (uidMatch !== null) effectiveUid = Number.parseInt(uidMatch[2]!, 10);
+      } catch {
+        return null;
+      }
+      matches.push({ uid: effectiveUid, pid, startTimeTicks, socketPath });
+      if (matches.length > 1) return null;
+    }
+    return matches.length === 1 ? matches[0]! : null;
+  }
+
+  if (process.platform === "darwin") {
+    const lsof = await execCommand("lsof", ["-n", "-P", "-F", "up", socketPath], PROBE_TIMEOUT_MS);
+    if (lsof.code !== 0) return null;
+    const pids: Array<{ pid: number; uid: number | null }> = [];
+    let current: { pid: number; uid: number | null } | null = null;
+    for (const line of lsof.stdout.split("\n")) {
+      if (line.startsWith("p")) {
+        const pid = Number.parseInt(line.slice(1), 10);
+        if (Number.isInteger(pid) && pid > 0) {
+          current = { pid, uid: null };
+          pids.push(current);
+        }
+      } else if (line.startsWith("u") && current !== null) {
+        const uid = Number.parseInt(line.slice(1), 10);
+        if (Number.isInteger(uid)) current.uid = uid;
+      }
+    }
+    if (pids.length !== 1) return null;
+    const found = pids[0]!;
+    if (found.uid === null) return null;
+    return { uid: found.uid, pid: found.pid, startTimeTicks: null, socketPath };
+  }
+
+  return null;
+}
+
 function execCommand(command: string, args: readonly string[], timeoutMs: number): Promise<ExecResult> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       command,
       [...args],
       { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
@@ -592,6 +1737,7 @@ function execCommand(command: string, args: readonly string[], timeoutMs: number
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });
       },
     );
+    child.stdin?.end();
   });
 }
 
@@ -619,4 +1765,5 @@ export default createCuaHostEntry({
       env: { ...process.env, CI: "1" },
     });
   },
+  inspectSocketOwner: defaultInspectSocketOwner,
 });

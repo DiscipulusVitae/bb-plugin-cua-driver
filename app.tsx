@@ -456,16 +456,37 @@ function setupChecks(host: Host): SetupCheck[] {
     },
   ];
   if (driver?.installed) {
+    const isOnDemandStandby =
+      driver.endpoint?.mode === "on-demand" &&
+      driver.daemonRunning === false &&
+      driver.health?.overall === "standby";
     checks.push({
       label: "Driver service",
       detail:
         driver.connected || driver.daemonRunning === true
           ? undefined
-          : driver.daemonRunning === false
-            ? "Starts automatically on the first tool call"
-            : "Checked automatically when a tool runs",
+          : isOnDemandStandby
+            ? "On-demand CUA runtime starts automatically on the first tool call"
+            : driver.daemonRunning === false
+              ? "Starts automatically on the first tool call"
+              : "Checked automatically when a tool runs",
       state: driver.connected || driver.daemonRunning === true ? "complete" : "automatic",
     });
+    if (driver.platform === "linux" && !isOnDemandStandby) {
+      if (driver.ready === false || driver.health?.overall === "degraded") {
+        checks.push({
+          label: "Runtime readiness",
+          detail: driver.health?.summary ?? "Runtime health checks reported degraded readiness.",
+          state: "required",
+        });
+      } else if (driver.ready !== true) {
+        checks.push({
+          label: "Runtime readiness",
+          detail: driver.health?.summary ?? "Run Check setup to verify runtime health.",
+          state: "waiting",
+        });
+      }
+    }
   }
   if (driver?.platform === "darwin" && driver.installed) {
     checks.push(

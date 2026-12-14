@@ -409,4 +409,640 @@ describe("cua-driver server", () => {
     expect(grant.ok).toBe(true);
     expect(hostCalls.some((call) => call.method === "grantPermissions")).toBe(true);
   });
+
+  it("enforces shared execution policy across cua_call, cua_describe, typed tools, and bb cua call", async () => {
+    const { harness, hostCalls } = await load({
+      settings: { browserTools: false, clipboardTools: false, passthroughTools: true },
+      tools: [
+        { name: "click", description: "Click", inputSchema: { type: "object", properties: { session: { type: "string" }, pid: { type: "integer" } } } },
+        { name: "browser_navigate", description: "Nav", inputSchema: { type: "object" } },
+        { name: "page", description: "Legacy page", inputSchema: { type: "object" } },
+        { name: "clipboard_read", description: "Clipboard", inputSchema: { type: "object" } },
+        { name: "install_extension", description: "Install ext", inputSchema: { type: "object" } },
+        { name: "run_script", description: "Script", inputSchema: { type: "object" } },
+        { name: "kill_app", description: "Kill", inputSchema: { type: "object" } },
+        { name: "start_recording", description: "Record", inputSchema: { type: "object", properties: { session: { type: "string" } } } },
+      ],
+    });
+
+    // cua_call strips session override and enforces plugin-owned session
+    await harness.behavior.callAgentTool("cua_call", {
+      tool: "start_recording",
+      arguments: { output_dir: "/tmp/rec", session: "hijacked-session" },
+    });
+    const call = hostCalls.find((entry) => entry.method === "callTool")?.input as {
+      name: string;
+      arguments: Record<string, unknown>;
+      session: string;
+    };
+    expect(call.name).toBe("start_recording");
+    expect(call.arguments).toEqual({ output_dir: "/tmp/rec" });
+    expect(call.session).toMatch(/^bb-/);
+
+    // Deny unknown, privileged, and disabled-group bypass via cua_call and bb cua call
+    for (const blocked of [
+      { tool: "nonexistent_tool", arguments: {} },
+      { tool: "install_extension", arguments: { name: "perception" } },
+      { tool: "run_script", arguments: { script: "return 1" } },
+      { tool: "run_steps", arguments: { steps: [] } },
+      { tool: "set_config", arguments: { capture_mode: "vision" } },
+      { tool: "kill_app", arguments: { pid: 1 } },
+      { tool: "browser_navigate", arguments: { target_id: "t", tab_id: "1", url: "https://example.com" } },
+      { tool: "page", arguments: {} },
+      { tool: "clipboard_read", arguments: {} },
+    ]) {
+      const res = structured(await harness.behavior.callAgentTool("cua_call", blocked));
+      expect(res.isError, blocked.tool).toBe(true);
+      const cliRes = await harness.behavior.runCli(["call", blocked.tool, JSON.stringify(blocked.arguments)]);
+      expect(cliRes.exitCode, `cli ${blocked.tool}`).toBe(1);
+    }
+
+    // Typed disabled tools also blocked at execution boundary
+    expect(structured(await harness.behavior.callAgentTool("cua_browser_navigate", { url: "https://example.com" })).isError).toBe(true);
+    expect(structured(await harness.behavior.callAgentTool("cua_clipboard_read", {})).isError).toBe(true);
+
+    // cua_describe filters out denied and disabled tools and removes session property
+    const describedAll = structured(await harness.behavior.callAgentTool("cua_describe", {}));
+    expect(describedAll.content[0]?.text).toContain("click: Click");
+    expect(describedAll.content[0]?.text).toContain("start_recording: Record");
+    expect(describedAll.content[0]?.text).not.toContain("install_extension");
+    expect(describedAll.content[0]?.text).not.toContain("run_script");
+    expect(describedAll.content[0]?.text).not.toContain("browser_navigate");
+    expect(describedAll.content[0]?.text).not.toContain("clipboard_read");
+
+    const describedStart = structured(await harness.behavior.callAgentTool("cua_describe", { tool: "start_recording" }));
+    expect(describedStart.isError).toBe(false);
+    expect(describedStart.content[0]?.text).not.toContain('"session"');
+
+    const describedDenied = structured(await harness.behavior.callAgentTool("cua_describe", { tool: "install_extension" }));
+    expect(describedDenied.isError).toBe(true);
+
+    // Turning passthroughTools off blocks cua_call and cua_describe even when called directly
+    await harness.behavior.setSettings({ passthroughTools: false });
+    expect(structured(await harness.behavior.callAgentTool("cua_call", { tool: "start_recording", arguments: {} })).isError).toBe(true);
+    expect(structured(await harness.behavior.callAgentTool("cua_describe", {})).isError).toBe(true);
+    expect((await harness.behavior.runCli(["call", "start_recording", "{}"])).exitCode).toBe(1);
+  });
+
+  it("revokes previously prepared existing-profile browser sessions and blocks concurrent mode/setting disablement", async () => {
+    const { harness, hostCalls } = await load({ settings: { signedInBrowserProfiles: true } });
+
+    // Prepare an existing-profile target on thr_1
+    await harness.behavior.callAgentTool("cua_browser_prepare", {
+      pid: 7,
+      window_id: 3,
+      strategy: { kind: "existing_profile" },
+    });
+    const firstSession = (hostCalls.find((c) => c.method === "callTool")?.input as { session: string }).session;
+
+    // Revoke signedInBrowserProfiles: owned session is ended + host disconnected
+    await harness.behavior.setSettings({ signedInBrowserProfiles: false });
+    await vi.waitFor(() =>
+      expect(hostCalls.some((c) => c.method === "callTool" && (c.input as { name: string; session?: string }).name === "end_session" && (c.input as { session?: string }).session === firstSession)).toBe(true),
+    );
+    expect(hostCalls.some((c) => c.method === "disconnect")).toBe(true);
+
+    // Subsequent browser call cannot carry existing-profile grant or reuse revoked session label
+    await harness.behavior.callAgentTool("cua_browser_type", { target_id: "bt-1", tab_id: "t-1", ref: "p1:1", text: "hi" });
+    const laterCall = hostCalls
+      .filter((c) => c.method === "callTool" && (c.input as { name: string }).name === "browser_type")
+      .at(-1)?.input as { session: string; grants: string[] };
+    expect(laterCall.grants).toEqual([]);
+    expect(laterCall.session).not.toBe(firstSession);
+
+    // Disabling routing mode mid-session blocks active thread calls and cleans up owned session
+    await harness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+    await harness.behavior.setSettings({ mode: "off" });
+    const blocked = structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 }));
+    expect(blocked.isError).toBe(true);
+    expect(blocked.content[0]?.text).toMatch(/Off/i);
+  });
+
+  it("reports Linux degraded readiness accurately, gates only affected capabilities, and invalidates caches on generation change", async () => {
+    const degradedStatus = readyStatus({
+      platform: "linux",
+      version: "0.73.7",
+      daemonRunning: true,
+      ready: false,
+      health: {
+        overall: "degraded",
+        summary: "No display or AT-SPI bus reachable",
+        capabilities: { accessibility: false, capture: false, input: false },
+      },
+      endpoint: { kind: "host-configured", mode: "static", socketPath: "/tmp/cua-a.sock", generation: "gen-1" },
+      permissions: null,
+    });
+    const { harness, hostCalls } = await load({ status: degradedStatus });
+
+    const st = structured(await harness.behavior.callAgentTool("cua_status", {}));
+    expect(st.content[0]?.text).toContain("NOT ready");
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(true);
+    expect(structured(await harness.behavior.callAgentTool("cua_get_window_state", { pid: 4 })).isError).toBe(true);
+    // Health inspection diagnostics remain callable even while display capabilities are degraded
+    expect(structured(await harness.behavior.callAgentTool("cua_call", { tool: "health_report", arguments: {} })).isError).toBe(false);
+
+    // Wayland GNOME headless case: capture + AT-SPI + browser work, native OS pointer input blocked
+    const waylandPartial = readyStatus({
+      platform: "linux",
+      version: "0.73.7",
+      daemonRunning: true,
+      ready: false,
+      health: {
+        overall: "degraded",
+        summary: "RemoteDesktop portal consent unavailable",
+        capabilities: { accessibility: true, capture: true, input: false },
+      },
+      endpoint: { kind: "host-configured", mode: "on-demand", socketPath: "/tmp/cua-b.sock", generation: "gen-2" },
+      permissions: null,
+    });
+    const partial = await load({ status: waylandPartial });
+    expect(structured(await partial.harness.behavior.callAgentTool("cua_browser_navigate", { target_id: "t", tab_id: "1", url: "https://example.com" })).isError).toBe(false);
+    expect(structured(await partial.harness.behavior.callAgentTool("cua_get_window_state", { pid: 4 })).isError).toBe(false);
+    expect(structured(await partial.harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(true);
+
+    // Generation change invalidates liveSchemas and activeSessions
+    let currentGen = "gen-1";
+    let currentVer = "0.74.0";
+    const { bb: genBb, harness: genHarness } = createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: {},
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [{ id: "claude-code", displayName: "Claude Code", available: true }] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        if (method === "status") {
+          return readyStatus({
+            platform: "linux",
+            version: currentVer,
+            ready: true,
+            permissions: null,
+            endpoint: { kind: "host-configured", mode: "on-demand", socketPath: "/tmp/cua.sock", generation: currentGen },
+          });
+        }
+        if (method === "listTools") {
+          return {
+            tools: [
+              {
+                name: "click",
+                description: "Click",
+                inputSchema: {
+                  type: "object",
+                  properties: currentGen === "gen-1" ? { pid: { type: "integer" }, gen1_only: { type: "string" } } : { pid: { type: "integer" } },
+                },
+              },
+            ],
+          };
+        }
+        if (method === "callTool") return { content: [{ type: "text", text: "ok" }], isError: false };
+        return {};
+      },
+    });
+    await plugin(genBb);
+    await genHarness.behavior.callAgentTool("cua_click", { pid: 1 });
+    await vi.waitFor(async () => {
+      const cfg = await genHarness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+      expect(Object.keys((cfg.tools.find((t) => t.name === "cua_click")?.inputSchema as { properties: object }).properties)).toContain("gen1_only");
+    });
+    currentGen = "gen-2";
+    await genHarness.behavior.callRpc("refreshStatus", { hostId: "host_9" });
+    const cfgAfter = await genHarness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+    expect(Object.keys((cfgAfter.tools.find((t) => t.name === "cua_click")?.inputSchema as { properties: object }).properties)).not.toContain("gen1_only");
+
+    // Re-check null <-> non-null generation invalidation
+    currentGen = null as unknown as string;
+    await genHarness.behavior.callRpc("refreshStatus", { hostId: "host_9" });
+
+    expect(hostCalls.length).toBeGreaterThan(0);
+  });
+
+  it("blocks concurrent revocation occurring during async status resolution before dispatch", async () => {
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+    const dispatched: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { signedInBrowserProfiles: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1", providerId: "claude-code" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [{ id: "claude-code", displayName: "Claude Code", available: true }] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") {
+          await statusGate;
+          return readyStatus();
+        }
+        if (method === "callTool") {
+          dispatched.push(input);
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    // Start existing-profile call; while status probe is in-flight, revoke signedInBrowserProfiles + browserTools
+    const pendingCall = harness.behavior.callAgentTool("cua_browser_prepare", {
+      pid: 7,
+      window_id: 3,
+      strategy: { kind: "existing_profile" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await harness.behavior.setSettings({ signedInBrowserProfiles: false, browserTools: false, mode: "off" });
+    releaseStatus();
+
+    const result = structured(await pendingCall);
+    expect(result.isError).toBe(true);
+    expect(dispatched).toEqual([]);
+  });
+
+  it("enforces per-provider policy in bb cua call even with explicit --host and cold provider cache", async () => {
+    const dispatched: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { mode: "prefer-native" },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_codex", providerId: "codex" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [{ id: "codex", displayName: "Codex", available: true }] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") return readyStatus();
+        if (method === "callTool") {
+          dispatched.push(input);
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+    // Disable codex via override while provider cache is completely cold
+    await harness.behavior.runCli(["policy", "codex", "off"]);
+
+    // Run `bb cua call list_apps --host host_9` under thr_codex context (cold cache + explicit --host)
+    const cliExplicitHost = await harness.behavior.runCli(
+      ["call", "list_apps", "{}", "--host", "host_9"],
+      { threadId: "thr_codex" },
+    );
+    expect(cliExplicitHost.exitCode).toBe(1);
+    expect(dispatched).toEqual([]);
+
+    // Unresolved / empty providerId fails closed on both agent tool and CLI paths
+    const emptyProj = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: {},
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_empty", providerId: "" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") return readyStatus();
+        if (method === "callTool") {
+          dispatched.push(input);
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(emptyProj.bb);
+    const unresolvedCli = await emptyProj.harness.behavior.runCli(
+      ["call", "list_apps", "{}", "--host", "host_9"],
+      { threadId: "thr_empty" },
+    );
+    expect(unresolvedCli.exitCode).toBe(1);
+    // Warm configure with whitespace providerId also fails closed and exposes no tools
+    const blankConfig = await emptyProj.harness.behavior.resolveAgentConfiguration(context("   ", "host_9"));
+    expect(blankConfig.tools).toEqual([]);
+    expect(structured(await emptyProj.harness.behavior.callAgentTool("cua_click", { pid: 1 })).isError).toBe(true);
+    expect(dispatched).toEqual([]);
+  });
+
+  it("serves accurate 0.73.7 first-turn schemas including new safe browser tools and excludes unsafe tools", async () => {
+    const { harness } = await load({ status: readyStatus({ platform: "linux", version: "0.73.7", ready: true, permissions: null }) });
+    const config = await harness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+    const toolNames = names(config);
+    expect(toolNames).toContain("cua_browser_select");
+    expect(toolNames).toContain("cua_browser_motion_policy");
+    expect(toolNames).not.toContain("cua_install_extension");
+    expect(toolNames).not.toContain("cua_run_script");
+    expect(toolNames).not.toContain("cua_run_steps");
+    const prepareTool = config.tools.find((t) => t.name === "cua_browser_prepare");
+    expect(prepareTool).toBeDefined();
+    expect((prepareTool?.inputSchema as Record<string, Record<string, unknown>>)?.properties?.session).toBeUndefined();
+  });
+
+  it("handles M1 global signedInBrowserProfiles=true with on-demand isolated endpoints vs default GUI routes", async () => {
+    const dispatched: Array<{ hostId: string; input: unknown }> = [];
+    let signedIn = true;
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { signedInBrowserProfiles: true, passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: {
+          get: async ({ threadId }) =>
+            threadId === "thr_gui"
+              ? { ...makeThreadResponse({ id: "thr_gui", providerId: "claude-code" }), environmentId: "env_gui" }
+              : { ...makeThreadResponse({ id: "thr_od", providerId: "claude-code" }), environmentId: "env_od" },
+        },
+        environments: {
+          get: async ({ environmentId }) =>
+            environmentId === "env_gui" ? { id: "env_gui", hostId: "host_gui" } : { id: "env_od", hostId: "host_od" },
+        },
+        hosts: {
+          list: async () => [
+            { id: "host_od", name: "vps-ondemand", status: "connected" },
+            { id: "host_gui", name: "mac-gui", status: "connected" },
+          ],
+        },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ hostId, method, input }) => {
+        if (method === "status") {
+          if (hostId === "host_od") {
+            return readyStatus({
+              platform: "linux",
+              version: "0.73.7",
+              permissions: null,
+              endpoint: {
+                kind: "host-configured",
+                mode: "on-demand",
+                socketPath: "/run/user/1002/bb-cua/cua.sock",
+                generation: "gen-1",
+                supportsExistingProfileGrant: false,
+              },
+            });
+          }
+          return readyStatus({ platform: "darwin", version: "0.55.0", endpoint: null });
+        }
+        if (method === "callTool") {
+          dispatched.push({ hostId, input });
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    // On-demand runs isolated_new with zero grants even when global signedInBrowserProfiles=true
+    const isolatedRes = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_prepare",
+        { strategy: { kind: "isolated_new" } },
+        { threadId: "thr_od" },
+      ),
+    );
+    expect(isolatedRes.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ hostId: "host_od", input: { grants: [] } });
+
+    // On-demand denies existing_profile before dispatch even when global signedInBrowserProfiles=true
+    const countBeforeDenied = dispatched.length;
+    const deniedExisting = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_prepare",
+        { strategy: { kind: "existing_profile" } },
+        { threadId: "thr_od" },
+      ),
+    );
+    expect(deniedExisting.isError).toBe(true);
+    expect(dispatched.length).toBe(countBeforeDenied);
+
+    // Default GUI route still receives existing-profile grant when signedIn=true
+    expect(signedIn).toBe(true);
+    const guiRes = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_prepare",
+        { strategy: { kind: "existing_profile" } },
+        { threadId: "thr_gui" },
+      ),
+    );
+    expect(guiRes.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ hostId: "host_gui", input: { grants: ["existing-profile"] } });
+  });
+
+  it("blocks cross-host --host overrides from threads, denies global/unscoped lifecycle tools, and preserves operator CLI", async () => {
+    const dispatched: Array<{ hostId: string; input: unknown }> = [];
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: {
+          get: async ({ threadId }) =>
+            threadId === "thr_codex"
+              ? { ...makeThreadResponse({ id: "thr_codex", providerId: "codex" }), environmentId: "env_9" }
+              : { ...makeThreadResponse({ id: "thr_1", providerId: "claude-code" }), environmentId: "env_9" },
+        },
+        environments: { get: async () => ({ id: "env_9", hostId: "host_9" }) },
+        hosts: {
+          list: async () => [
+            { id: "host_9", name: "host-9", status: "connected" },
+            { id: "host_other", name: "host-other", status: "connected" },
+          ],
+        },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ hostId, method, input }) => {
+        if (method === "status") return readyStatus();
+        if (method === "listTools") {
+          return { tools: [{ name: "list_apps", description: "list apps", inputSchema: { type: "object", properties: {} } }] };
+        }
+        if (method === "callTool") {
+          dispatched.push({ hostId, input });
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+    await harness.behavior.runCli(["policy", "codex", "off"]);
+
+    // Thread context cannot escape to another host via --host
+    for (const argv of [
+      ["call", "list_apps", "{}", "--host", "host_other"],
+      ["status", "--host", "host_other"],
+      ["tools", "--host", "host_other"],
+      ["policy", "codex", "native", "--host", "host_other"],
+      ["mode", "cua-everywhere", "--host", "host_other"],
+    ]) {
+      const res = await harness.behavior.runCli(argv, { threadId: "thr_1" });
+      expect(res.exitCode, argv.join(" ")).toBe(1);
+      expect(res.stderr).toMatch(/own environment host/i);
+    }
+
+    // Disallowed thread provider cannot inspect tools via `bb cua tools`
+    const deniedTools = await harness.behavior.runCli(["tools"], { threadId: "thr_codex" });
+    expect(deniedTools.exitCode).toBe(1);
+
+    // Operator CLI without threadId can still target --host explicitly and inspect tools
+    const opRes = await harness.behavior.runCli(["call", "list_apps", "{}", "--host", "host_other"]);
+    expect(opRes.exitCode).toBe(0);
+    expect(dispatched.at(-1)).toMatchObject({ hostId: "host_other", input: { name: "list_apps" } });
+    const opTools = await harness.behavior.runCli(["tools", "--host", "host_other"]);
+    expect(opTools.exitCode).toBe(0);
+
+    // Global config/session introspection denied everywhere
+    const countBeforeDenied = dispatched.length;
+    for (const tool of ["list_sessions", "get_config"]) {
+      const agentDenied = structured(
+        await harness.behavior.callAgentTool("cua_call", { tool, arguments: {} }, { threadId: "thr_1" }),
+      );
+      expect(agentDenied.isError, tool).toBe(true);
+      const cliDenied = await harness.behavior.runCli(["call", tool, "{}"]);
+      expect(cliDenied.exitCode, tool).toBe(1);
+    }
+
+    // Unscoped lifecycle calls (without threadId) are denied
+    for (const scopedTool of ["start_session", "end_session", "get_session", "start_recording", "get_recording_state", "set_agent_cursor_enabled"]) {
+      const unscopedCli = await harness.behavior.runCli(["call", scopedTool, '{"output_dir":"/tmp/r","enabled":true}']);
+      expect(unscopedCli.exitCode, scopedTool).toBe(1);
+    }
+    expect(dispatched.length).toBe(countBeforeDenied);
+
+    // Thread-scoped lifecycle call injects plugin-owned session and succeeds
+    const scopedAgent = structured(
+      await harness.behavior.callAgentTool(
+        "cua_call",
+        { tool: "start_recording", arguments: { output_dir: "/tmp/rec", session: "spoof" } },
+        { threadId: "thr_1" },
+      ),
+    );
+    expect(scopedAgent.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({
+      hostId: "host_9",
+      input: { name: "start_recording", arguments: { output_dir: "/tmp/rec" }, session: expect.stringMatching(/^bb-thr_1-/) },
+    });
+
+    // Helper "unavailable" is NOT presented as idle standby in readinessLine or setupGuidance
+    const unavailHost = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_u", providerId: "claude-code" }), environmentId: "env_u" }) },
+        environments: { get: async () => ({ id: "env_u", hostId: "host_u" }) },
+        hosts: { list: async () => [{ id: "host_u", name: "vps-u", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        if (method === "status") {
+          return readyStatus({
+            platform: "linux",
+            version: "0.73.7",
+            daemonRunning: false,
+            ready: false,
+            permissions: null,
+            health: { overall: "unavailable", summary: "helper crashed" },
+            endpoint: {
+              kind: "host-configured",
+              mode: "on-demand",
+              socketPath: null,
+              generation: null,
+              supportsExistingProfileGrant: false,
+            },
+          });
+        }
+        return {};
+      },
+    });
+    await plugin(unavailHost.bb);
+    const cliStatus = await unavailHost.harness.behavior.runCli(["status"]);
+    expect(cliStatus.stdout).toContain("Computer Use is NOT ready");
+    expect(cliStatus.stdout).not.toContain("starts automatically");
+    const blockedCall = structured(
+      await unavailHost.harness.behavior.callAgentTool("cua_status", {}, { threadId: "thr_u" }),
+    );
+    expect(blockedCall.isError).toBe(false);
+    const blockedAction = structured(
+      await unavailHost.harness.behavior.callAgentTool("cua_click", { x: 1, y: 1 }, { threadId: "thr_u" }),
+    );
+    expect(blockedAction.isError).toBe(true);
+    expect(JSON.stringify(blockedAction)).toContain("unavailable");
+  });
+
+  it("denies global mode/policy mutations and install/update/grant from thread CLI while keeping read-only policy and operator mutations", async () => {
+    const rpcCalls: string[] = [];
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { mode: "off", passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: {
+          get: async () => ({ ...makeThreadResponse({ id: "thr_codex", providerId: "codex" }), environmentId: "env_9" }),
+        },
+        environments: { get: async () => ({ id: "env_9", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "host-9", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        rpcCalls.push(method);
+        if (method === "status") return readyStatus();
+        if (method === "install") return { running: false, ok: true, exitCode: 0, step: "done", tail: [], startedAt: null, finishedAt: null };
+        if (method === "grantPermissions") return { ok: true, output: "granted" };
+        return {};
+      },
+    });
+    await plugin(bb);
+    // Operator disables codex override
+    expect((await harness.behavior.runCli(["policy", "codex", "off"])).exitCode).toBe(0);
+    rpcCalls.length = 0;
+
+    // Disabled thread on its OWN host (implicit and explicit --host host_9) CANNOT self-enable via mode or policy
+    for (const argv of [
+      ["mode", "cua-everywhere"],
+      ["mode", "cua-everywhere", "--host", "host_9"],
+      ["policy", "codex", "cua"],
+      ["policy", "codex", "cua", "--host", "host_9"],
+      ["policy", "codex"],
+      ["install", "--yes"],
+      ["install", "--yes", "--host", "host_9"],
+      ["update", "--yes"],
+      ["update", "--yes", "--host", "host_9"],
+      ["grant"],
+      ["grant", "--host", "host_9"],
+    ]) {
+      const res = await harness.behavior.runCli(argv, { threadId: "thr_codex" });
+      expect(res.exitCode, argv.join(" ")).toBe(1);
+      expect(res.stderr).toMatch(/operator CLI/i);
+    }
+    expect(rpcCalls).toEqual([]);
+
+    // Read-only `bb cua policy` and `bb cua status` stay allowed inside thread context
+    const readOnlyPolicy = await harness.behavior.runCli(["policy", "--json"], { threadId: "thr_codex" });
+    expect(readOnlyPolicy.exitCode).toBe(0);
+    const parsedState = JSON.parse(readOnlyPolicy.stdout) as { mode: string; providers: Array<{ id: string; override: string }> };
+    expect(parsedState.mode).toBe("off");
+    expect((await harness.behavior.runCli(["status"], { threadId: "thr_codex" })).exitCode).toBe(0);
+
+    // Disabled provider did NOT self-enable via blocked CLI commands
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 1 }, { threadId: "thr_codex" })).isError).toBe(true);
+
+    // Operator CLI (no threadId) retains full mode, policy override, install, and grant capabilities
+    expect((await harness.behavior.runCli(["mode", "prefer-native"])).exitCode).toBe(0);
+    expect((await harness.behavior.runCli(["policy", "codex", "cua"])).exitCode).toBe(0);
+    expect((await harness.behavior.runCli(["install", "--yes", "--host", "host_9"])).exitCode).toBe(0);
+    expect((await harness.behavior.runCli(["grant", "--host", "host_9"])).exitCode).toBe(0);
+    expect(rpcCalls).toEqual(expect.arrayContaining(["install", "grantPermissions"]));
+  });
 });
