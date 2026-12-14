@@ -494,17 +494,29 @@ export default async function plugin(bb: BbPluginApi) {
     return status;
   }
 
+  function rememberThreadProvider(threadId: string, rawProviderId: unknown): string | null {
+    if (typeof rawProviderId !== "string") {
+      providerByThread.delete(threadId);
+      return null;
+    }
+    const trimmed = rawProviderId.trim();
+    if (trimmed.length === 0) {
+      providerByThread.delete(threadId);
+      return null;
+    }
+    providerByThread.set(threadId, trimmed);
+    if (providerByThread.size > 4096) {
+      const oldest = providerByThread.keys().next().value;
+      if (oldest !== undefined) providerByThread.delete(oldest);
+    }
+    return trimmed;
+  }
+
   async function resolveHostId(threadId: string): Promise<string> {
     const cached = hostByThread.get(threadId);
     if (cached !== undefined && providerByThread.has(threadId)) return cached;
     const thread = await bb.sdk.threads.get({ threadId });
-    if (typeof thread.providerId === "string" && thread.providerId.trim().length > 0 && !providerByThread.has(threadId)) {
-      providerByThread.set(threadId, thread.providerId.trim());
-      if (providerByThread.size > 4096) {
-        const oldest = providerByThread.keys().next().value;
-        if (oldest !== undefined) providerByThread.delete(oldest);
-      }
-    }
+    if (!providerByThread.has(threadId)) rememberThreadProvider(threadId, thread.providerId);
     if (cached !== undefined) return cached;
     if (thread.environmentId === null) {
       throw new Error("This thread has no environment, so there is no machine to drive.");
@@ -549,7 +561,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (options.threadId !== undefined) {
       const providerId = providerByThread.get(options.threadId);
-      if (providerId === undefined) {
+      if (providerId === undefined || providerId.trim().length === 0) {
         return "Thread provider identity could not be resolved; Computer Use request denied.";
       }
       if (resolveProviderDecision(policy(), providerId) !== "cua") {
@@ -645,13 +657,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function ensureThreadProvider(threadId: string): Promise<void> {
     if (providerByThread.has(threadId)) return;
     const thread = await bb.sdk.threads.get({ threadId });
-    if (typeof thread.providerId === "string" && thread.providerId.trim().length > 0) {
-      providerByThread.set(threadId, thread.providerId.trim());
-      if (providerByThread.size > 4096) {
-        const oldest = providerByThread.keys().next().value;
-        if (oldest !== undefined) providerByThread.delete(oldest);
-      }
-    }
+    rememberThreadProvider(threadId, thread.providerId);
     if (!hostByThread.has(threadId) && thread.environmentId !== null) {
       const environment = await bb.sdk.environments.get({ environmentId: thread.environmentId });
       hostByThread.set(threadId, environment.hostId);
@@ -812,12 +818,9 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.agents.configure((context) => {
-    providerByThread.set(context.thread.id, context.provider.id);
-    if (providerByThread.size > 4096) {
-      const oldest = providerByThread.keys().next().value;
-      if (oldest !== undefined) providerByThread.delete(oldest);
-    }
-    const decision = resolveProviderDecision(policy(), context.provider.id);
+    const providerId = rememberThreadProvider(context.thread.id, context.provider.id);
+    if (providerId === null) return { tools: [], skills: [] };
+    const decision = resolveProviderDecision(policy(), providerId);
     if (decision !== "cua") return { tools: [], skills: [] };
     const status = statusCache.get(context.host.id) ?? null;
     return {

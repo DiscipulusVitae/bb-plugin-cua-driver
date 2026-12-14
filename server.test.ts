@@ -727,6 +727,9 @@ describe("cua-driver server", () => {
       { threadId: "thr_empty" },
     );
     expect(unresolvedCli.exitCode).toBe(1);
+    // Warm configure with whitespace providerId also fails closed and exposes no tools
+    const blankConfig = await emptyProj.harness.behavior.resolveAgentConfiguration(context("   ", "host_9"));
+    expect(blankConfig.tools).toEqual([]);
     expect(structured(await emptyProj.harness.behavior.callAgentTool("cua_click", { pid: 1 })).isError).toBe(true);
     expect(dispatched).toEqual([]);
   });
