@@ -488,9 +488,15 @@ interface OwnedRuntimeLease {
 interface AuthorizedTargetBinding {
   readonly sessionKey: string;
   readonly ownerGeneration: string;
+  readonly chromePid: number;
+  readonly windowId: number;
   readonly targetId: string;
+  readonly discoveredTabIds: Set<string>;
   readonly tabIds: Set<string>;
-  readonly isolated: boolean;
+}
+
+function authorizedTargetBindingKey(sessionKey: string, targetId: string): string {
+  return JSON.stringify([sessionKey, targetId]);
 }
 
 class NonRetryableHostError extends Error {}
@@ -547,7 +553,6 @@ export function createCuaHostEntry(deps: HostDependencies) {
   let connectedChromeOwnerGen: string | null = null;
   let connectedChromePid: number | null = null;
   let connectedAllowedWindowIds: readonly number[] | null = null;
-  const isolatedPreparedPids = new Set<number>();
   const authorizedTargetBindings = new Map<string, AuthorizedTargetBinding>();
   const authorizedSessionsUsedExistingProfile = new Set<string>();
   let connectEpoch = 0;
@@ -556,7 +561,6 @@ export function createCuaHostEntry(deps: HostDependencies) {
     connectedChromeOwnerGen = null;
     connectedChromePid = null;
     connectedAllowedWindowIds = null;
-    isolatedPreparedPids.clear();
     authorizedTargetBindings.clear();
     authorizedSessionsUsedExistingProfile.clear();
   }
@@ -1739,14 +1743,12 @@ export function createCuaHostEntry(deps: HostDependencies) {
           }
           const reqTarget = typeof input.arguments.target_id === "string" ? input.arguments.target_id : null;
           const reqPid = typeof input.arguments.pid === "number" ? input.arguments.pid : null;
-          const isIsolatedRequest =
-            (input.name === "browser_prepare" && input.arguments.allow_launch === true && !isExistingProfileAttach(input.name, input.arguments)) ||
-            (reqPid !== null && isolatedPreparedPids.has(reqPid)) ||
-            (reqTarget !== null && authorizedTargetBindings.get(reqTarget)?.isolated === true);
           if (!input.grants.includes("existing-profile")) {
             if (
               isExistingProfileAttach(input.name, input.arguments) ||
-              ((input.name === "page" || input.name === "get_browser_state" || TARGETED_BROWSER_TOOLS.has(input.name)) && !isIsolatedRequest)
+              input.name === "page" ||
+              input.name === "get_browser_state" ||
+              TARGETED_BROWSER_TOOLS.has(input.name)
             ) {
               if (client !== null && !client.isClosed) {
                 await disconnectAsync("existing-profile permission disabled").catch(() => undefined);
@@ -1796,16 +1798,24 @@ export function createCuaHostEntry(deps: HostDependencies) {
           const argWindowId = typeof args.window_id === "number" ? args.window_id : null;
           const argTargetId = typeof args.target_id === "string" ? args.target_id : null;
           const argTabId = typeof args.tab_id === "string" ? args.tab_id : null;
-          const isIsolatedTarget = argTargetId !== null && authorizedTargetBindings.get(argTargetId)?.isolated === true;
-          const isIsolatedPid = argPid !== null && isolatedPreparedPids.has(argPid);
-          if (argPid !== null && !isIsolatedPid) {
+          if (input.name === "browser_prepare" && (argPid === null || argWindowId === null)) {
+            throw new NonRetryableHostError(
+              "browser_prepare on authorized-host requires the exact canonical Chrome (agent) pid and window_id.",
+            );
+          }
+          if (input.name === "get_browser_state" && argTargetId === null && (argPid === null || argWindowId === null)) {
+            throw new NonRetryableHostError(
+              "get_browser_state bind mode requires an exact pid and window_id from the canonical Chrome (agent) owner.",
+            );
+          }
+          if (argPid !== null) {
             if (connectedChromePid === null || argPid !== connectedChromePid) {
               throw new NonRetryableHostError(
                 `Requested pid ${String(argPid)} does not match verified canonical Chrome (agent) pid ${String(connectedChromePid)}.`,
               );
             }
           }
-          if (argWindowId !== null && !isIsolatedPid) {
+          if (argWindowId !== null) {
             if (connectedAllowedWindowIds === null || !connectedAllowedWindowIds.includes(argWindowId)) {
               throw new NonRetryableHostError(
                 `Requested window_id ${String(argWindowId)} is not a verified window of canonical Chrome (agent).`,
@@ -1813,22 +1823,46 @@ export function createCuaHostEntry(deps: HostDependencies) {
             }
           }
           if (TARGETED_BROWSER_TOOLS.has(input.name) || (input.name === "get_browser_state" && argTargetId !== null)) {
-            if (argTargetId === null) {
-              throw new NonRetryableHostError(`Tool ${input.name} requires a session-bound target_id.`);
+            if (argTargetId === null || argTargetId.trim().length === 0) {
+              throw new NonRetryableHostError(`Tool ${input.name} requires a non-empty session-bound target_id.`);
             }
-            const binding = authorizedTargetBindings.get(argTargetId);
+            const binding = authorizedTargetBindings.get(authorizedTargetBindingKey(sessionKey, argTargetId));
             const expectedGen = connectedChromeOwnerGen ?? "";
-            if (binding === undefined || binding.sessionKey !== sessionKey || (!binding.isolated && binding.ownerGeneration !== expectedGen)) {
+            if (binding === undefined || binding.sessionKey !== sessionKey || binding.ownerGeneration !== expectedGen) {
               throw new NonRetryableHostError(
                 `Target capability ${argTargetId} is missing, belongs to another session, or expired after Chrome (agent) handoff.`,
               );
             }
-            if (argTabId !== null && argTabId.length > 0 && !binding.tabIds.has(argTabId)) {
+            if (
+              connectedChromePid === null ||
+              binding.chromePid !== connectedChromePid ||
+              connectedAllowedWindowIds === null ||
+              !connectedAllowedWindowIds.includes(binding.windowId) ||
+              (argPid !== null && argPid !== binding.chromePid) ||
+              (argWindowId !== null && argWindowId !== binding.windowId)
+            ) {
               throw new NonRetryableHostError(
-                `Tab capability ${argTabId} is not bound to session target ${argTargetId}.`,
+                `Target capability ${argTargetId} is not bound to the current canonical Chrome (agent) PID/window.`,
               );
             }
-          } else if (input.name === "page" && !isIsolatedTarget && !isIsolatedPid) {
+            if (TARGETED_BROWSER_TOOLS.has(input.name)) {
+              if (argTabId === null || argTabId.trim().length === 0) {
+                throw new NonRetryableHostError(`Tool ${input.name} requires an explicit non-empty tab_id selection.`);
+              }
+              if (!binding.tabIds.has(argTabId)) {
+                throw new NonRetryableHostError(
+                  `Tab capability ${argTabId} has not been explicitly selected for session target ${argTargetId}.`,
+                );
+              }
+            } else if (input.name === "get_browser_state") {
+              if (argTabId === null || argTabId.trim().length === 0) {
+                throw new NonRetryableHostError("get_browser_state target mode requires an explicit non-empty tab_id selection.");
+              }
+              if (!binding.discoveredTabIds.has(argTabId)) {
+                throw new NonRetryableHostError(`Tab ${argTabId} was not discovered for session target ${argTargetId}.`);
+              }
+            }
+          } else if (input.name === "page") {
             if (!input.grants.includes("existing-profile")) {
               throw new NonRetryableHostError("Legacy page tool is blocked when signed-in browser profiles are disabled.");
             }
@@ -1845,35 +1879,60 @@ export function createCuaHostEntry(deps: HostDependencies) {
         }
         if (endpoint.mode === "authorized-host" && !result.isError && result.structuredContent !== null && typeof result.structuredContent === "object") {
           const structuredObj = result.structuredContent as Record<string, unknown>;
-          if (input.name === "browser_prepare" && args.allow_launch === true && typeof structuredObj.prepared_pid === "number") {
-            isolatedPreparedPids.add(structuredObj.prepared_pid);
-          }
           if (input.name === "browser_prepare" && isExistingProfileAttach(input.name, args)) {
             authorizedSessionsUsedExistingProfile.add(sessionKey);
           }
           if (input.name === "get_browser_state" && typeof structuredObj.target_id === "string") {
             const mintedTargetId = structuredObj.target_id;
-            const prevBinding = authorizedTargetBindings.get(mintedTargetId);
-            const nextTabIds = new Set<string>(prevBinding?.tabIds ?? []);
-            if (typeof structuredObj.tab_id === "string" && structuredObj.tab_id.length > 0) {
-              nextTabIds.add(structuredObj.tab_id);
-            }
+            const bindingKey = authorizedTargetBindingKey(sessionKey, mintedTargetId);
+            const requestedTargetId = typeof args.target_id === "string" ? args.target_id : null;
+            const requestedTabId = typeof args.tab_id === "string" && args.tab_id.trim().length > 0 ? args.tab_id : null;
+            const prevBinding = authorizedTargetBindings.get(bindingKey);
+            const discoveredTabIds = new Set<string>();
             if (Array.isArray(structuredObj.tabs)) {
               for (const tab of structuredObj.tabs) {
-                if (tab !== null && typeof tab === "object" && typeof (tab as { tab_id?: unknown }).tab_id === "string") {
-                  nextTabIds.add((tab as { tab_id: string }).tab_id);
+                if (
+                  tab !== null &&
+                  typeof tab === "object" &&
+                  typeof (tab as { tab_id?: unknown }).tab_id === "string" &&
+                  (tab as { tab_id: string }).tab_id.trim().length > 0
+                ) {
+                  discoveredTabIds.add((tab as { tab_id: string }).tab_id);
                 }
               }
             }
-            const isolated =
-              (typeof args.pid === "number" && isolatedPreparedPids.has(args.pid)) || prevBinding?.isolated === true;
-            authorizedTargetBindings.set(mintedTargetId, {
-              sessionKey,
-              ownerGeneration: connectedChromeOwnerGen ?? "",
-              targetId: mintedTargetId,
-              tabIds: nextTabIds,
-              isolated,
-            });
+            if (requestedTargetId !== null && requestedTargetId !== mintedTargetId) {
+              throw new NonRetryableHostError("get_browser_state returned a different target_id than the explicitly selected target.");
+            }
+            if (requestedTabId !== null) {
+              if (structuredObj.tab_id !== requestedTabId) {
+                throw new NonRetryableHostError("get_browser_state did not confirm the explicitly selected tab_id.");
+              }
+              if (prevBinding === undefined || !prevBinding.discoveredTabIds.has(requestedTabId)) {
+                throw new NonRetryableHostError("get_browser_state selected a tab that was not discovered for this session target.");
+              }
+              const selectedTabIds = new Set(prevBinding.tabIds);
+              selectedTabIds.add(requestedTabId);
+              authorizedTargetBindings.set(bindingKey, {
+                ...prevBinding,
+                tabIds: selectedTabIds,
+              });
+            } else {
+              const bindPid = typeof args.pid === "number" ? args.pid : null;
+              const bindWindowId = typeof args.window_id === "number" ? args.window_id : null;
+              if (bindPid === null || bindWindowId === null) {
+                throw new NonRetryableHostError("get_browser_state bind mode did not retain the verified canonical pid/window.");
+              }
+              authorizedTargetBindings.set(bindingKey, {
+                sessionKey,
+                ownerGeneration: connectedChromeOwnerGen ?? "",
+                chromePid: bindPid,
+                windowId: bindWindowId,
+                targetId: mintedTargetId,
+                discoveredTabIds,
+                tabIds: new Set<string>(),
+              });
+            }
           }
         }
         return {

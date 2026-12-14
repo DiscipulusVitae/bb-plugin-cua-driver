@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   CATALOG,
   CATALOG_BY_NAME,
+  TARGETED_BROWSER_TOOLS,
   UPSTREAM_TOOL_POLICY,
   advertisedSchema,
   classifyUpstreamTool,
+  checkAuthorizedHostToolRestriction,
   overridableSchema,
   sanitizeProviderSchema,
   schemaAcceptsSession,
@@ -19,6 +21,34 @@ function propertyNames(schema: Record<string, unknown>): string[] {
 }
 
 describe("catalog", () => {
+  it("enforces the authorized-host browser boundary across discovery and typed tool policy", () => {
+    expect(TARGETED_BROWSER_TOOLS.has("browser_motion_policy")).toBe(true);
+    expect(checkAuthorizedHostToolRestriction("browser_pointer", { delivery_mode: "foreground" })).toMatch(/Delivery mode/);
+    expect(checkAuthorizedHostToolRestriction("get_window_state", {})).toMatch(/Desktop input, capture/);
+    expect(checkAuthorizedHostToolRestriction("page", {})).toMatch(/Legacy "page" tool is blocked/);
+    expect(checkAuthorizedHostToolRestriction("browser_prepare", {})).toMatch(/exact canonical Chrome.*pid and window_id/);
+    expect(checkAuthorizedHostToolRestriction("get_browser_state", {})).toMatch(/exact canonical Chrome.*pid and window_id/);
+    expect(checkAuthorizedHostToolRestriction("get_browser_state", { target_id: "target-1" })).toBeNull();
+    expect(
+      checkAuthorizedHostToolRestriction("browser_prepare", {
+        pid: 1,
+        window_id: 1,
+        strategy: { kind: "existing_profile" },
+        allow_launch: true,
+      }),
+    ).toMatch(/Isolated browser launch/);
+    expect(
+      checkAuthorizedHostToolRestriction("browser_prepare", {
+        pid: 1,
+        window_id: 1,
+        strategy: { kind: "existing_profile", fallback: "isolated_new" },
+      }),
+    ).toMatch(/Only strategy/);
+    expect(
+      checkAuthorizedHostToolRestriction("browser_prepare", { pid: 1, window_id: 1, strategy: { kind: "existing_profile" } }),
+    ).toBeNull();
+  });
+
   it("advertises Cua Driver's own schema for every upstream tool, without the plugin-owned session", () => {
     for (const entry of CATALOG) {
       if (entry.upstream === null) continue;

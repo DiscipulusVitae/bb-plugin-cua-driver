@@ -1565,7 +1565,7 @@ describe("cua host entry", () => {
     let activeLeaseId = "bb-host-auth-L1";
     let activeOwnerGen = "own-headless-1";
     let activeChromePid = 9001;
-    let activeWinIds = [10];
+    let activeWinIds = [10, 11];
     let daemonGrants = "--grant existing-profile";
     let ownerUnavailable: string | null = null;
     const mcpDispatches: string[] = [];
@@ -1705,13 +1705,21 @@ describe("cua host entry", () => {
             const p = msg.params as { name: string; arguments: Record<string, unknown> };
             mcpDispatches.push(p.name);
             const result =
-              p.name === "get_browser_state" && typeof p.arguments.pid === "number"
+              p.name === "get_browser_state" &&
+              (typeof p.arguments.pid === "number" || typeof p.arguments.target_id === "string")
                 ? {
                     content: [{ type: "text", text: "bound" }],
                     isError: false,
                     structuredContent: {
                       target_id: `bt-${activeGen}`,
-                      tabs: [{ tab_id: `tab-safe-${activeGen}`, url: "http://127.0.0.1/probe", active: false }],
+                      ...(typeof p.arguments.tab_id === "string" ? { tab_id: p.arguments.tab_id } : {}),
+                      tabs:
+                        typeof p.arguments.tab_id === "string"
+                          ? [{ tab_id: p.arguments.tab_id, url: "http://127.0.0.1/probe", active: false }]
+                          : [
+                              { tab_id: `tab-safe-${activeGen}`, url: "http://127.0.0.1/probe", active: false },
+                              { tab_id: `tab-protected-${activeGen}`, url: "https://chatgpt.com/", active: true },
+                            ],
                     },
                   }
                 : { content: [{ type: "text", text: "ok" }], isError: false };
@@ -1779,20 +1787,51 @@ describe("cua host entry", () => {
         arguments: { pid: 9001, window_id: 10, delivery_mode: "foreground", strategy: { kind: "existing_profile" } },
         grants: ["existing-profile"],
       }),
-    ).rejects.toThrow(/Foreground delivery_mode/);
+    ).rejects.toThrow(/Delivery mode/);
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_pointer",
+        arguments: { target_id: "bt-g1", tab_id: "tab-safe-g1", action: "scroll", delivery_mode: "foreground" },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/Delivery mode/);
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_prepare",
+        arguments: { pid: 9001, window_id: 10, allow_launch: true, strategy: { kind: "existing_profile" } },
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/Isolated browser launch/);
+    await expect(
+      h.experimental_call("callTool", { name: "browser_prepare", arguments: { pid: 9001, window_id: 10 }, grants: ["existing-profile"] }),
+    ).rejects.toThrow(/Only strategy/);
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_prepare",
+        arguments: { strategy: { kind: "existing_profile" } },
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/exact canonical Chrome.*pid and window_id/);
+    await expect(
+      h.experimental_call("callTool", { name: "page", arguments: { pid: 9001 }, grants: ["existing-profile"] }),
+    ).rejects.toThrow(/Legacy "page" tool is blocked/);
+    await expect(
+      h.experimental_call("callTool", { name: "get_browser_state", arguments: {}, session: "sess-1", grants: ["existing-profile"] }),
+    ).rejects.toThrow(/bind mode requires the exact canonical Chrome.*pid and window_id/);
 
     // Empty grants (signedInBrowserProfiles=false) blocks existing_profile attach, generic page, and non-isolated browser bind
     await expect(
       h.experimental_call("callTool", { name: "browser_prepare", arguments: { pid: 9001, window_id: 10, strategy: { kind: "existing_profile" } }, grants: [] }),
     ).rejects.toThrow(/Signed-in browser profile permission is disabled/);
     await expect(h.experimental_call("callTool", { name: "page", arguments: { pid: 9001 }, grants: [] })).rejects.toThrow(
-      /Signed-in browser profile permission is disabled/,
+      /Legacy "page" tool is blocked/,
     );
     await expect(h.experimental_call("callTool", { name: "get_browser_state", arguments: { pid: 9001, window_id: 10 }, grants: [] })).rejects.toThrow(
       /Signed-in browser profile permission is disabled/,
     );
 
-    // Valid authorized attach -> foreign PID/window rejected -> bind -> foreign session/tab rejected -> valid tab allowed
+    // Valid authorized attach -> foreign PID/window rejected -> discovery without implicit tab authorization
     await h.experimental_call("callTool", {
       name: "browser_prepare",
       arguments: { pid: 9001, window_id: 10, strategy: { kind: "existing_profile" } },
@@ -1822,6 +1861,68 @@ describe("cua host entry", () => {
       session: "sess-1",
       grants: ["existing-profile"],
     });
+    // Discovery is read-only; an enumerated tab becomes usable only after explicit selection.
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_type",
+        arguments: { target_id: "bt-g1", tab_id: "tab-safe-g1", ref: "p1:0", text: "unselected" },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/not been explicitly selected/);
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_type",
+        arguments: { target_id: "bt-g1", tab_id: "tab-protected-g1", ref: "p1:0", text: "protected" },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/not been explicitly selected/);
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_type",
+        arguments: { target_id: "bt-g1", tab_id: "   ", ref: "p1:0", text: "blank" },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/explicit non-empty tab_id/);
+    await h.experimental_call("callTool", {
+      name: "get_browser_state",
+      arguments: { target_id: "bt-g1", tab_id: "tab-safe-g1" },
+      session: "sess-1",
+      grants: ["existing-profile"],
+    });
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_motion_policy",
+        arguments: { target_id: "bt-g1", tab_id: "" },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/explicit non-empty tab_id selection/);
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_type",
+        arguments: { target_id: "bt-g1", tab_id: "tab-safe-g1", pid: 9001, window_id: 11, ref: "p1:0", text: "wrong-window" },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/not bound to the current canonical Chrome \(agent\) PID\/window/);
+    // Opaque target IDs are scoped by the plugin session, even if a driver reuses a value.
+    await h.experimental_call("callTool", {
+      name: "get_browser_state",
+      arguments: { pid: 9001, window_id: 10 },
+      session: "sess-2",
+      grants: ["existing-profile"],
+    });
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_type",
+        arguments: { target_id: "bt-g1", tab_id: "tab-safe-g1", ref: "p1:0", text: "cross-session" },
+        session: "sess-2",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/not been explicitly selected/);
     await expect(
       h.experimental_call("callTool", {
         name: "browser_type",
@@ -1837,7 +1938,7 @@ describe("cua host entry", () => {
         session: "sess-1",
         grants: ["existing-profile"],
       }),
-    ).rejects.toThrow(/not bound to session target/);
+    ).rejects.toThrow(/not been explicitly selected/);
 
     await h.experimental_call("callTool", {
       name: "browser_type",

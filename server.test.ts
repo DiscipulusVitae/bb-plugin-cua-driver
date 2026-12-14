@@ -1111,6 +1111,39 @@ describe("cua-driver server", () => {
         ),
       ).isError,
     ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_browser_pointer",
+          { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_call",
+          { tool: "browser_pointer", arguments: { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" } },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect((await harness.behavior.runCli(["call", "browser_pointer", '{"target_id":"bt-1","tab_id":"tab-1","action":"scroll","delivery_mode":"foreground"}'])).exitCode).toBe(1);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_browser_prepare",
+          { pid: 9001, window_id: 1, allow_launch: true, strategy: { kind: "existing_profile" } },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool("cua_call", { tool: "page", arguments: { pid: 9001 } }, { threadId: "thr_ag" }),
+      ).isError,
+    ).toBe(true);
 
     // Prepare with signedInBrowserProfiles=true succeeds
     const prep = structured(
