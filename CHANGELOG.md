@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+- Synced bundled upstream tool schemas to Cua Driver `0.73.7` (66 tools),
+  retaining Gemini-safe recursive schema sanitization and adding safe
+  `cua_browser_select` and `cua_browser_motion_policy` typed browser tools.
+- Unified shared execution policy across typed tools, `cua_call`,
+  `cua_describe`, and `bb cua call`:
+  - Fail closed on unknown tools and block privileged/unsafe tools
+    (`install_extension`, `run_script`, `run_steps`, `parallel_mouse_drag`,
+    `set_config`, `kill_app`, `install_ffmpeg`, `replay_trajectory`) by default.
+  - Enforce `browserTools` (including legacy `page`), `clipboardTools`,
+    `passthroughTools`, and routing `mode`/`overrides` identically across typed
+    and generic routes.
+  - Strip and enforce plugin-owned `session` at both `server.ts` and `host.ts`
+    boundaries.
+  - Revoke and disconnect owned `existing-profile` sessions immediately when
+    **Signed-in browser profiles**, **Browser tools**, or routing policy turns off.
+- Scoped `parseDaemonGrants` / daemon verification by UID, PID, and socket path,
+  failing closed on foreign or ambiguous daemons and disconnecting when grants shrink.
+- Added read-only Linux `health_report` readiness probing (separating transport
+  `connected` and `daemonRunning` from `ready` / `health` without side effects),
+  plus host-owned endpoint & on-demand lifecycle seam (`BB_CUA_SOCKET`,
+  `BB_CUA_ENDPOINT_MODE`, `BB_CUA_RUNTIME_HELPER`) with generation-based cache invalidation.
+
 ## 0.2.0
 
 Validated live against Cua Driver 0.28.2 on macOS (see `docs/TASKS.md`, M2).

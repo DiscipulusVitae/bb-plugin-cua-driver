@@ -4,6 +4,8 @@ import {
   CATALOG,
   CATALOG_BY_NAME,
   PLUGIN_MANAGED_ARGUMENTS,
+  advertisedSchema,
+  classifyUpstreamTool,
   overridableSchema,
   toolNamesForGroups,
   type CatalogEntry,
@@ -33,7 +35,7 @@ import {
   type RoutingMode,
   type RoutingPolicy,
 } from "./src/policy.js";
-import { UPSTREAM_DRIVER_VERSION } from "./src/upstream-schemas.generated.js";
+import { UPSTREAM_DRIVER_VERSION, UPSTREAM_SCHEMAS } from "./src/upstream-schemas.generated.js";
 
 const OVERRIDES_KEY = "policy-overrides";
 const STATUS_KEY_PREFIX = "driver-status:";
@@ -41,6 +43,7 @@ const SKILL_NAME = "cua-computer-use";
 const REALTIME_CHANNEL = "state-changed";
 const SESSION_LABEL_MAX = 125;
 const STATUS_FRESH_MS = 30_000;
+const DEGRADED_STATUS_FRESH_MS = 5_000;
 const SETTINGS_PATH = "/settings/plugins/cua-driver";
 
 export const INSTALL_INSTRUCTIONS = [
@@ -152,14 +155,22 @@ function readinessLine(status: DriverStatus | null): string {
       `macOS permissions are missing or unconfirmed: ${missing.join(", ")}. Open ${SETTINGS_PATH}, expand this machine, and select Grant macOS permissions.`,
     );
   }
-  if (status.daemonRunning === false) parts.push("The driver service was not running at last check; the first call starts it on demand.");
+  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false) {
+    parts.push("On-demand CUA runtime is idle (starts automatically on the first CUA tool call).");
+  } else if (status.health?.overall === "degraded" || status.ready === false) {
+    parts.push(
+      `Computer Use is NOT ready (${status.health?.summary ?? "runtime health degraded"}). Run \`bb cua status\` or open ${SETTINGS_PATH}.`,
+    );
+  } else if (status.daemonRunning === false) {
+    parts.push("The driver service was not running at last check; the first call starts it on demand.");
+  }
   if (status.updateAvailable === true && status.latestVersion !== null) {
     parts.push(`Cua Driver ${status.latestVersion} is available; tell the user they can update from ${SETTINGS_PATH} or with \`bb cua update --yes\`.`);
   }
   return parts.join(" ");
 }
 
-function setupGuidance(status: DriverStatus, hostId: string): string | null {
+function setupGuidance(status: DriverStatus, hostId: string, upstream?: string): string | null {
   if (!status.installed) {
     return [
       "Computer Use setup is required because Cua Driver is not installed on this machine.",
@@ -168,12 +179,33 @@ function setupGuidance(status: DriverStatus, hostId: string): string | null {
     ].join("\n\n");
   }
   const missing = missingMacPermissions(status);
-  if (missing.length === 0) return null;
-  return [
-    `Computer Use setup is required. macOS permissions are missing or unconfirmed: **${missing.join(", ")}**.`,
-    `[Open Computer Use settings](${SETTINGS_PATH}), expand this machine, and select **Grant macOS permissions**. Approve the system prompts; a one-time direct-capture prompt may also appear on the first screenshot.`,
-    `CLI alternative: \`bb cua grant --host ${hostId}\`. Retry the tool after the checklist shows Ready.`,
-  ].join("\n\n");
+  if (missing.length > 0) {
+    return [
+      `Computer Use setup is required. macOS permissions are missing or unconfirmed: **${missing.join(", ")}**.`,
+      `[Open Computer Use settings](${SETTINGS_PATH}), expand this machine, and select **Grant macOS permissions**. Approve the system prompts; a one-time direct-capture prompt may also appear on the first screenshot.`,
+      `CLI alternative: \`bb cua grant --host ${hostId}\`. Retry the tool after the checklist shows Ready.`,
+    ].join("\n\n");
+  }
+  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false) {
+    return null;
+  }
+  if (status.health !== undefined && status.health !== null && status.health.overall === "degraded") {
+    const policy = upstream !== undefined ? classifyUpstreamTool(upstream) : null;
+    if (policy?.capability === "read" && (upstream === "health_report" || upstream === "check_permissions" || upstream === "check_for_update" || upstream === "get_guide" || upstream === "get_config")) {
+      return null;
+    }
+    const caps = status.health.capabilities;
+    const noDisplay = caps !== undefined && caps.accessibility === false && caps.capture === false;
+    const needsCapture = policy?.capability === "capture" && caps?.capture === false;
+    const needsInput = policy?.capability === "input" && caps?.input === false;
+    if (noDisplay || needsCapture || needsInput || (status.ready === false && caps === undefined)) {
+      return [
+        `Computer Use is degraded on ${hostId} and cannot run \`${upstream ?? "this tool"}\`: ${status.health.summary ?? "runtime unhealthy"}.`,
+        `[Open Computer Use settings](${SETTINGS_PATH}), expand this machine, check its setup, or run \`bb cua status --host ${hostId}\`.`,
+      ].join("\n\n");
+    }
+  }
+  return null;
 }
 
 function toolResultText(result: ToolCallResult): string {
@@ -184,6 +216,12 @@ function toolResultText(result: ToolCallResult): string {
   } catch {
     return content;
   }
+}
+
+export function stripManagedArguments(raw: Record<string, unknown>): Record<string, unknown> {
+  const value: Record<string, unknown> = { ...raw };
+  for (const key of PLUGIN_MANAGED_ARGUMENTS) delete value[key];
+  return value;
 }
 
 /**
@@ -209,9 +247,7 @@ export function forwardableArguments(
   if (typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, error: `Arguments for ${entry.name} must be a JSON object.` };
   }
-  const value: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
-  for (const key of PLUGIN_MANAGED_ARGUMENTS) delete value[key];
-  return { ok: true, value };
+  return { ok: true, value: stripManagedArguments(raw as Record<string, unknown>) };
 }
 
 /** True when a browser_prepare call asks to attach to a person's own signed-in profile. */
@@ -295,10 +331,6 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   let snapshot: SettingsSnapshot = toSnapshot(await settings.get());
-  settings.onChange((next) => {
-    snapshot = toSnapshot(next);
-    bb.realtime.publish(REALTIME_CHANNEL, { reason: "settings" });
-  });
 
   let overrides = normalizePolicy({
     mode: snapshot.mode,
@@ -308,11 +340,15 @@ export default async function plugin(bb: BbPluginApi) {
   const statusRefreshedAt = new Map<string, number>();
   const installByHost = new Map<string, InstallState>();
   const hostByThread = new Map<string, string>();
-  const activeSessions = new Map<string, { hostId: string; label: string }>();
+  const providerByThread = new Map<string, string>();
+  const activeSessions = new Map<string, { hostId: string; label: string; usedExistingProfile: boolean }>();
   const sessionEpoch = Date.now().toString(36);
   let sessionCounter = 0;
   /** tools/list as each machine reported it, keyed by host, for per-session schemas. */
-  const liveSchemas = new Map<string, { version: string | null; schemas: Map<string, Record<string, unknown>> }>();
+  const liveSchemas = new Map<
+    string,
+    { version: string | null; generation: string | null; schemas: Map<string, Record<string, unknown>> }
+  >();
 
   function grants(): DriverGrant[] {
     return snapshot.signedInBrowserProfiles ? ["existing-profile"] : [];
@@ -326,8 +362,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function rememberSchemas(hostId: string, tools: ReadonlyArray<{ name: string; inputSchema: Record<string, unknown> }>): void {
+    const cached = statusCache.get(hostId);
     liveSchemas.set(hostId, {
-      version: statusCache.get(hostId)?.version ?? null,
+      version: cached?.version ?? null,
+      generation: cached?.endpoint?.generation ?? null,
       schemas: new Map(
         tools.flatMap((tool) => {
           const schema = overridableSchema(tool.inputSchema);
@@ -342,6 +380,39 @@ export default async function plugin(bb: BbPluginApi) {
     rememberSchemas(hostId, result.tools);
     return result;
   }
+
+  function endSessionsMatching(predicate: (threadId: string, session: { hostId: string; label: string; usedExistingProfile: boolean }) => boolean, disconnectHost = false): void {
+    const hostsToDisconnect = new Set<string>();
+    for (const [threadId, session] of activeSessions) {
+      if (!predicate(threadId, session)) continue;
+      if (disconnectHost) hostsToDisconnect.add(session.hostId);
+      endSession(threadId);
+    }
+    if (disconnectHost) {
+      for (const hostId of hostsToDisconnect) {
+        void host.call("disconnect", null, { hostId }).catch(() => undefined);
+      }
+    }
+  }
+
+  function applySettingsTransition(prev: SettingsSnapshot, next: SettingsSnapshot): void {
+    if (prev.signedInBrowserProfiles && !next.signedInBrowserProfiles) {
+      endSessionsMatching((_tid, s) => s.usedExistingProfile, true);
+    }
+    if (prev.browserTools && !next.browserTools) {
+      endSessionsMatching(() => true);
+    }
+    if (prev.mode !== "off" && next.mode === "off") {
+      endSessionsMatching(() => true);
+    }
+  }
+
+  settings.onChange((next) => {
+    const prev = snapshot;
+    snapshot = toSnapshot(next);
+    applySettingsTransition(prev, snapshot);
+    bb.realtime.publish(REALTIME_CHANNEL, { reason: "settings" });
+  });
 
   for (const key of await bb.storage.kv.list(STATUS_KEY_PREFIX)) {
     const parsed = driverStatusSchema.safeParse(await bb.storage.kv.get<unknown>(key));
@@ -406,7 +477,17 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function refreshStatus(hostId: string, probeDaemon: boolean, signal?: AbortSignal): Promise<DriverStatus> {
+    const previous = statusCache.get(hostId);
     const status = await host.call("status", { probeDaemon }, { hostId, ...(signal ? { signal } : {}) });
+    const prevGen = previous?.endpoint?.generation ?? null;
+    const nextGen = status.endpoint?.generation ?? null;
+    if (
+      previous !== undefined &&
+      (previous.version !== status.version || (nextGen !== null && prevGen !== null && prevGen !== nextGen))
+    ) {
+      liveSchemas.delete(hostId);
+      forgetHostSessions(hostId);
+    }
     statusCache.set(hostId, status);
     statusRefreshedAt.set(hostId, Date.now());
     await bb.storage.kv.set(`${STATUS_KEY_PREFIX}${hostId}`, status);
@@ -437,13 +518,61 @@ export default async function plugin(bb: BbPluginApi) {
     return connected.id;
   }
 
-  function sessionFor(threadId: string, hostId: string): string {
+  function sessionFor(threadId: string, hostId: string): { label: string; usedExistingProfile: boolean } {
     const active = activeSessions.get(threadId);
-    if (active?.hostId === hostId) return active.label;
+    if (active?.hostId === hostId) return active;
     sessionCounter += 1;
     const label = sessionLabel(snapshot.sessionPrefix, `${threadId}-${sessionEpoch}-${sessionCounter.toString(36)}`);
-    activeSessions.set(threadId, { hostId, label });
-    return label;
+    const next = { hostId, label, usedExistingProfile: false };
+    activeSessions.set(threadId, next);
+    return next;
+  }
+
+  function checkUpstreamAuthorization(
+    upstream: string,
+    args: Record<string, unknown>,
+    options: { threadId?: string; viaPassthrough?: boolean },
+  ): string | null {
+    const viaPassthrough = options.viaPassthrough ?? false;
+    if (viaPassthrough && !snapshot.passthroughTools) {
+      return "Passthrough tools (cua_call) are disabled in Computer Use settings.";
+    }
+    if (snapshot.mode === "off") {
+      return "Computer Use routing mode is Off.";
+    }
+    if (options.threadId !== undefined) {
+      const providerId = providerByThread.get(options.threadId);
+      if (providerId !== undefined && resolveProviderDecision(policy(), providerId) !== "cua") {
+        return `Computer Use is not enabled for provider ${providerId}.`;
+      }
+    }
+    const toolPolicy = classifyUpstreamTool(upstream);
+    if (toolPolicy === null) {
+      return `Upstream tool "${upstream}" is not in the Computer Use allowlist.`;
+    }
+    if (toolPolicy.group === "denied") {
+      return `Upstream tool "${upstream}" is disabled by Computer Use security policy.`;
+    }
+    if (!toolPolicy.typed && !snapshot.passthroughTools) {
+      return `Upstream tool "${upstream}" requires Passthrough tools to be enabled.`;
+    }
+    if (toolPolicy.group === "browser" && !snapshot.browserTools) {
+      return "Browser tools are disabled in Computer Use settings.";
+    }
+    if (toolPolicy.group === "clipboard" && !snapshot.clipboardTools) {
+      return "Clipboard tools are disabled in Computer Use settings.";
+    }
+    if (options.threadId !== undefined) {
+      const session = activeSessions.get(options.threadId);
+      if (session?.usedExistingProfile && !snapshot.signedInBrowserProfiles && toolPolicy.group === "browser") {
+        endSession(options.threadId);
+        return `Signed-in browser profiles were turned off, revoking this session's prepared browser target. Turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) or retry in a fresh isolated browser session.`;
+      }
+    }
+    if (!snapshot.signedInBrowserProfiles && requestsExistingProfile(upstream, args)) {
+      return `Attaching to a signed-in browser profile is turned off. Ask the user to turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) if they want this, or work in a separate browser.`;
+    }
+    return null;
   }
 
   async function callDriver(
@@ -452,19 +581,28 @@ export default async function plugin(bb: BbPluginApi) {
     args: Record<string, unknown>,
     options: { threadId?: string; signal?: AbortSignal },
   ): Promise<ToolCallResult> {
+    const cleanArgs = stripManagedArguments(args);
     const send = (label: string | undefined) =>
       host.call(
         "callTool",
-        { name, arguments: args, grants: grants(), ...(label === undefined ? {} : { session: label }) },
+        { name, arguments: cleanArgs, grants: grants(), ...(label === undefined ? {} : { session: label }) },
         { hostId, ...(options.signal ? { signal: options.signal } : {}) },
       );
     if (options.threadId === undefined) return send(undefined);
-    const result = await send(sessionFor(options.threadId, hostId));
+    const currentSession = sessionFor(options.threadId, hostId);
+    if (requestsExistingProfile(name, cleanArgs) && snapshot.signedInBrowserProfiles) {
+      currentSession.usedExistingProfile = true;
+    }
+    const result = await send(currentSession.label);
     if (!isEndedSessionFailure(result)) return result;
     // The driver ended this thread's session (for example after an idle
     // disconnect); a fresh label starts a new one. Retry exactly once.
     activeSessions.delete(options.threadId);
-    return send(sessionFor(options.threadId, hostId));
+    const freshSession = sessionFor(options.threadId, hostId);
+    if (requestsExistingProfile(name, cleanArgs) && snapshot.signedInBrowserProfiles) {
+      freshSession.usedExistingProfile = true;
+    }
+    return send(freshSession.label);
   }
 
   function failure(text: string): ToolCallResult {
@@ -474,7 +612,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function statusForTool(hostId: string, signal?: AbortSignal): Promise<DriverStatus> {
     const cached = statusCache.get(hostId);
     const refreshedAt = statusRefreshedAt.get(hostId);
-    if (cached !== undefined && refreshedAt !== undefined && Date.now() - refreshedAt < STATUS_FRESH_MS) return cached;
+    const ttl = cached?.ready === false || cached?.health?.overall === "degraded" ? DEGRADED_STATUS_FRESH_MS : STATUS_FRESH_MS;
+    if (cached !== undefined && refreshedAt !== undefined && Date.now() - refreshedAt < ttl) return cached;
     return refreshStatus(hostId, true, signal);
   }
 
@@ -482,29 +621,37 @@ export default async function plugin(bb: BbPluginApi) {
     hostId: string,
     name: string,
     args: Record<string, unknown>,
-    options: { threadId?: string; signal?: AbortSignal },
+    options: { threadId?: string; signal?: AbortSignal; viaPassthrough?: boolean },
   ): Promise<ToolCallResult> {
-    if (!snapshot.signedInBrowserProfiles && requestsExistingProfile(name, args)) {
-      return failure(
-        `Attaching to a signed-in browser profile is turned off. Ask the user to turn on **Signed-in browser profiles** in [Computer Use settings](${SETTINGS_PATH}) if they want this, or work in a separate browser.`,
-      );
-    }
+    const cleanArgs = stripManagedArguments(args);
+    const denied = checkUpstreamAuthorization(name, cleanArgs, options);
+    if (denied !== null) return failure(denied);
+
     const status = await statusForTool(hostId, options.signal);
-    const guidance = setupGuidance(status, hostId);
+    const guidance = setupGuidance(status, hostId, name);
     if (guidance !== null) return failure(guidance);
 
-    const result = await callDriver(hostId, name, args, options);
+    const result = await callDriver(hostId, name, cleanArgs, options);
     if (!isPermissionFailure(result)) return result;
 
     const refreshed = await refreshStatus(hostId, true, options.signal).catch(() => status);
     const recovery =
-      setupGuidance(refreshed, hostId) ??
+      setupGuidance(refreshed, hostId, name) ??
       [
         "Computer Use was blocked by a system permission while using Cua Driver.",
         `[Open Computer Use settings](${SETTINGS_PATH}), expand this machine, run **Grant macOS permissions**, and retry after the checklist shows Ready.`,
         `CLI alternative: \`bb cua grant --host ${hostId}\`.`,
       ].join("\n\n");
     return failure(`${recovery}\n\nDriver detail: ${toolResultText(result).trim().slice(0, 500)}`);
+  }
+
+  function filterAllowedDescribeTools(
+    tools: ReadonlyArray<{ name: string; description: string; inputSchema: Record<string, unknown> }>,
+    threadId?: string,
+  ) {
+    return tools
+      .filter((tool) => checkUpstreamAuthorization(tool.name, {}, { threadId, viaPassthrough: true }) === null)
+      .map((tool) => ({ ...tool, inputSchema: advertisedSchema(tool.inputSchema) }));
   }
 
   async function executeCatalogTool(
@@ -526,28 +673,53 @@ export default async function plugin(bb: BbPluginApi) {
         return { content: [{ type: "text", text: `${readinessLine(status)}\n\n${JSON.stringify(status, null, 2)}` }], isError: false };
       }
       if (entry.name === "cua_describe") {
-        const { tools } = await listHostTools(hostId, context.signal);
+        if (!snapshot.passthroughTools) {
+          return failure("Passthrough tools (cua_describe) are disabled in Computer Use settings.");
+        }
+        const cachedStatus = statusCache.get(hostId);
+        let rawTools: ReadonlyArray<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+        if (cachedStatus?.endpoint?.mode === "on-demand" && cachedStatus.daemonRunning === false) {
+          rawTools = Object.entries(UPSTREAM_SCHEMAS).map(([name, schema]) => ({
+            name,
+            description: CATALOG_BY_NAME.get(`cua_${name}`)?.description ?? `${name} (bundled ${UPSTREAM_DRIVER_VERSION})`,
+            inputSchema: schema,
+          }));
+        } else {
+          rawTools = (await listHostTools(hostId, context.signal)).tools;
+        }
+        const allowed = filterAllowedDescribeTools(rawTools, context.threadId);
         const wanted = typeof args.tool === "string" ? args.tool : null;
         if (wanted === null) {
           return {
-            content: [{ type: "text", text: tools.map((tool) => `${tool.name}: ${tool.description.split("\n")[0] ?? ""}`).join("\n") }],
+            content: [{ type: "text", text: allowed.map((tool) => `${tool.name}: ${tool.description.split("\n")[0] ?? ""}`).join("\n") }],
             isError: false,
           };
         }
-        const found = tools.find((tool) => tool.name === wanted);
-        if (found === undefined) return failure(`Cua Driver has no tool named ${wanted}.`);
+        const blocked = checkUpstreamAuthorization(wanted, {}, { threadId: context.threadId, viaPassthrough: true });
+        if (blocked !== null) return failure(blocked);
+        const found = allowed.find((tool) => tool.name === wanted);
+        if (found === undefined) return failure(`Cua Driver has no available tool named ${wanted}.`);
         return { content: [{ type: "text", text: JSON.stringify(found, null, 2) }], isError: false };
       }
       if (entry.name === "cua_call") {
         const upstream = typeof args.tool === "string" ? args.tool : "";
         const forwarded =
-          typeof args.arguments === "object" && args.arguments !== null ? (args.arguments as Record<string, unknown>) : {};
-        return await callConfiguredDriver(hostId, upstream, forwarded, context);
+          typeof args.arguments === "object" && args.arguments !== null && !Array.isArray(args.arguments)
+            ? stripManagedArguments(args.arguments as Record<string, unknown>)
+            : {};
+        return await callConfiguredDriver(hostId, upstream, forwarded, { ...context, viaPassthrough: true });
       }
       if (entry.upstream === null) return failure(`Tool ${toolName} has no upstream mapping.`);
-      const result = await callConfiguredDriver(hostId, entry.upstream, args, context);
-      const version = statusCache.get(hostId)?.version ?? null;
-      if (version !== null && version !== UPSTREAM_DRIVER_VERSION && liveSchemas.get(hostId)?.version !== version) {
+      const result = await callConfiguredDriver(hostId, entry.upstream, args, { ...context, viaPassthrough: false });
+      const status = statusCache.get(hostId);
+      const version = status?.version ?? null;
+      const generation = status?.endpoint?.generation ?? null;
+      const cachedLive = liveSchemas.get(hostId);
+      if (
+        version !== null &&
+        version !== UPSTREAM_DRIVER_VERSION &&
+        (cachedLive?.version !== version || (generation !== null && cachedLive?.generation !== generation))
+      ) {
         void listHostTools(hostId).catch((error: unknown) =>
           bb.log.debug(`reading tools/list from ${hostId} failed: ${errorMessage(error)}`),
         );
@@ -584,14 +756,23 @@ export default async function plugin(bb: BbPluginApi) {
   function toolSelection(name: string, hostId: string): string | { name: string; parameters: Record<string, unknown> } {
     const entry = CATALOG_BY_NAME.get(name);
     if (entry === undefined || entry.upstream === null) return name;
-    const version = statusCache.get(hostId)?.version ?? null;
+    const status = statusCache.get(hostId);
+    const version = status?.version ?? null;
     if (version === null || version === UPSTREAM_DRIVER_VERSION) return name;
+    const generation = status?.endpoint?.generation ?? null;
     const live = liveSchemas.get(hostId);
-    const schema = live?.version === version ? live.schemas.get(entry.upstream) : undefined;
+    if (live?.version !== version) return name;
+    if (generation !== null && live.generation !== generation) return name;
+    const schema = live.schemas.get(entry.upstream);
     return schema === undefined ? name : { name, parameters: schema };
   }
 
   bb.agents.configure((context) => {
+    providerByThread.set(context.thread.id, context.provider.id);
+    if (providerByThread.size > 512) {
+      const oldest = providerByThread.keys().next().value;
+      if (oldest !== undefined) providerByThread.delete(oldest);
+    }
     const decision = resolveProviderDecision(policy(), context.provider.id);
     if (decision !== "cua") return { tools: [], skills: [] };
     const status = statusCache.get(context.host.id) ?? null;
@@ -636,18 +817,30 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  function revokeDisabledProviders(): void {
+    const current = policy();
+    endSessionsMatching((threadId) => {
+      const providerId = providerByThread.get(threadId);
+      return providerId !== undefined && resolveProviderDecision(current, providerId) !== "cua";
+    });
+  }
+
   async function saveOverride(providerId: string, override: ProviderOverride): Promise<void> {
     const next = { ...overrides };
     if (override === "inherit") delete next[providerId];
     else next[providerId] = override;
     overrides = next;
     await bb.storage.kv.set(OVERRIDES_KEY, next);
+    revokeDisabledProviders();
     bb.realtime.publish(REALTIME_CHANNEL, { reason: "policy" });
   }
 
   async function saveMode(mode: RoutingMode): Promise<void> {
+    const prev = snapshot;
     await bb.sdk.plugins.updateSettings({ pluginId: bb.pluginId, values: { mode } });
     snapshot = { ...snapshot, mode };
+    applySettingsTransition(prev, snapshot);
+    revokeDisabledProviders();
     bb.realtime.publish(REALTIME_CHANNEL, { reason: "policy" });
   }
 
@@ -784,8 +977,8 @@ export default async function plugin(bb: BbPluginApi) {
           const result = await callConfiguredDriver(
             await targetHost(),
             tool,
-            parsed,
-            ctx.threadId === undefined ? {} : { threadId: ctx.threadId },
+            stripManagedArguments(parsed),
+            { ...(ctx.threadId === undefined ? {} : { threadId: ctx.threadId }), viaPassthrough: true },
           );
           const text = result.content
             .map((part) => (part.type === "text" ? part.text : `[image ${part.mimeType}, ${part.data.length} base64 chars]`))
@@ -855,7 +1048,7 @@ export default async function plugin(bb: BbPluginApi) {
     void host
       .call(
         "callTool",
-        { name: "end_session", arguments: { session: active.label }, grants: grants() },
+        { name: "end_session", arguments: {}, session: active.label, grants: grants() },
         { hostId: active.hostId },
       )
       .catch((error: unknown) => bb.log.debug(`end_session for ${threadId} failed: ${errorMessage(error)}`));
@@ -866,11 +1059,13 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.deleted", ({ thread }) => {
     endSession(thread.id);
     hostByThread.delete(thread.id);
+    providerByThread.delete(thread.id);
   });
 
   bb.onDispose(() => {
     activeSessions.clear();
     hostByThread.clear();
+    providerByThread.clear();
     statusRefreshedAt.clear();
   });
 }

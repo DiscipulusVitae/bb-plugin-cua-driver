@@ -22,6 +22,41 @@ export const toolCallResultSchema = z
   .strict();
 export type ToolCallResult = z.infer<typeof toolCallResultSchema>;
 
+export const driverHealthCheckSchema = z
+  .object({
+    name: z.string(),
+    status: z.string(),
+    message: z.string().nullable().optional(),
+  })
+  .strict();
+
+export const driverHealthSchema = z
+  .object({
+    overall: z.string(),
+    summary: z.string().nullable(),
+    capabilities: z
+      .object({
+        accessibility: z.boolean().nullable(),
+        capture: z.boolean().nullable(),
+        input: z.boolean().nullable(),
+      })
+      .strict()
+      .optional(),
+    checks: z.array(driverHealthCheckSchema).optional(),
+  })
+  .strict();
+export type DriverHealth = z.infer<typeof driverHealthSchema>;
+
+export const driverEndpointSchema = z
+  .object({
+    kind: z.enum(["default", "host-configured"]),
+    mode: z.enum(["default", "static", "on-demand"]),
+    socketPath: z.string().nullable(),
+    generation: z.string().nullable(),
+  })
+  .strict();
+export type DriverEndpoint = z.infer<typeof driverEndpointSchema>;
+
 export const driverStatusSchema = z
   .object({
     platform: z.enum(["darwin", "linux", "win32", "other"]),
@@ -29,6 +64,9 @@ export const driverStatusSchema = z
     binaryPath: z.string().nullable(),
     version: z.string().nullable(),
     daemonRunning: z.boolean().nullable(),
+    ready: z.boolean().nullable().optional(),
+    health: driverHealthSchema.nullable().optional(),
+    endpoint: driverEndpointSchema.nullable().optional(),
     permissions: z
       .object({
         accessibility: z.boolean().nullable(),

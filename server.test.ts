@@ -409,4 +409,221 @@ describe("cua-driver server", () => {
     expect(grant.ok).toBe(true);
     expect(hostCalls.some((call) => call.method === "grantPermissions")).toBe(true);
   });
+
+  it("enforces shared execution policy across cua_call, cua_describe, typed tools, and bb cua call", async () => {
+    const { harness, hostCalls } = await load({
+      settings: { browserTools: false, clipboardTools: false, passthroughTools: true },
+      tools: [
+        { name: "click", description: "Click", inputSchema: { type: "object", properties: { session: { type: "string" }, pid: { type: "integer" } } } },
+        { name: "browser_navigate", description: "Nav", inputSchema: { type: "object" } },
+        { name: "page", description: "Legacy page", inputSchema: { type: "object" } },
+        { name: "clipboard_read", description: "Clipboard", inputSchema: { type: "object" } },
+        { name: "install_extension", description: "Install ext", inputSchema: { type: "object" } },
+        { name: "run_script", description: "Script", inputSchema: { type: "object" } },
+        { name: "kill_app", description: "Kill", inputSchema: { type: "object" } },
+        { name: "start_recording", description: "Record", inputSchema: { type: "object", properties: { session: { type: "string" } } } },
+      ],
+    });
+
+    // cua_call strips session override and enforces plugin-owned session
+    await harness.behavior.callAgentTool("cua_call", {
+      tool: "start_recording",
+      arguments: { output_dir: "/tmp/rec", session: "hijacked-session" },
+    });
+    const call = hostCalls.find((entry) => entry.method === "callTool")?.input as {
+      name: string;
+      arguments: Record<string, unknown>;
+      session: string;
+    };
+    expect(call.name).toBe("start_recording");
+    expect(call.arguments).toEqual({ output_dir: "/tmp/rec" });
+    expect(call.session).toMatch(/^bb-/);
+
+    // Deny unknown, privileged, and disabled-group bypass via cua_call and bb cua call
+    for (const blocked of [
+      { tool: "nonexistent_tool", arguments: {} },
+      { tool: "install_extension", arguments: { name: "perception" } },
+      { tool: "run_script", arguments: { script: "return 1" } },
+      { tool: "run_steps", arguments: { steps: [] } },
+      { tool: "set_config", arguments: { capture_mode: "vision" } },
+      { tool: "kill_app", arguments: { pid: 1 } },
+      { tool: "browser_navigate", arguments: { target_id: "t", tab_id: "1", url: "https://example.com" } },
+      { tool: "page", arguments: {} },
+      { tool: "clipboard_read", arguments: {} },
+    ]) {
+      const res = structured(await harness.behavior.callAgentTool("cua_call", blocked));
+      expect(res.isError, blocked.tool).toBe(true);
+      const cliRes = await harness.behavior.runCli(["call", blocked.tool, JSON.stringify(blocked.arguments)]);
+      expect(cliRes.exitCode, `cli ${blocked.tool}`).toBe(1);
+    }
+
+    // Typed disabled tools also blocked at execution boundary
+    expect(structured(await harness.behavior.callAgentTool("cua_browser_navigate", { url: "https://example.com" })).isError).toBe(true);
+    expect(structured(await harness.behavior.callAgentTool("cua_clipboard_read", {})).isError).toBe(true);
+
+    // cua_describe filters out denied and disabled tools and removes session property
+    const describedAll = structured(await harness.behavior.callAgentTool("cua_describe", {}));
+    expect(describedAll.content[0]?.text).toContain("click: Click");
+    expect(describedAll.content[0]?.text).toContain("start_recording: Record");
+    expect(describedAll.content[0]?.text).not.toContain("install_extension");
+    expect(describedAll.content[0]?.text).not.toContain("run_script");
+    expect(describedAll.content[0]?.text).not.toContain("browser_navigate");
+    expect(describedAll.content[0]?.text).not.toContain("clipboard_read");
+
+    const describedStart = structured(await harness.behavior.callAgentTool("cua_describe", { tool: "start_recording" }));
+    expect(describedStart.isError).toBe(false);
+    expect(describedStart.content[0]?.text).not.toContain('"session"');
+
+    const describedDenied = structured(await harness.behavior.callAgentTool("cua_describe", { tool: "install_extension" }));
+    expect(describedDenied.isError).toBe(true);
+
+    // Turning passthroughTools off blocks cua_call and cua_describe even when called directly
+    await harness.behavior.setSettings({ passthroughTools: false });
+    expect(structured(await harness.behavior.callAgentTool("cua_call", { tool: "start_recording", arguments: {} })).isError).toBe(true);
+    expect(structured(await harness.behavior.callAgentTool("cua_describe", {})).isError).toBe(true);
+    expect((await harness.behavior.runCli(["call", "start_recording", "{}"])).exitCode).toBe(1);
+  });
+
+  it("revokes previously prepared existing-profile browser sessions and blocks concurrent mode/setting disablement", async () => {
+    const { harness, hostCalls } = await load({ settings: { signedInBrowserProfiles: true } });
+
+    // Prepare an existing-profile target on thr_1
+    await harness.behavior.callAgentTool("cua_browser_prepare", {
+      pid: 7,
+      window_id: 3,
+      strategy: { kind: "existing_profile" },
+    });
+    const firstSession = (hostCalls.find((c) => c.method === "callTool")?.input as { session: string }).session;
+
+    // Revoke signedInBrowserProfiles: owned session is ended + host disconnected
+    await harness.behavior.setSettings({ signedInBrowserProfiles: false });
+    await vi.waitFor(() =>
+      expect(hostCalls.some((c) => c.method === "callTool" && (c.input as { name: string; session?: string }).name === "end_session" && (c.input as { session?: string }).session === firstSession)).toBe(true),
+    );
+    expect(hostCalls.some((c) => c.method === "disconnect")).toBe(true);
+
+    // Subsequent browser call cannot carry existing-profile grant or reuse revoked session label
+    await harness.behavior.callAgentTool("cua_browser_type", { target_id: "bt-1", tab_id: "t-1", ref: "p1:1", text: "hi" });
+    const laterCall = hostCalls
+      .filter((c) => c.method === "callTool" && (c.input as { name: string }).name === "browser_type")
+      .at(-1)?.input as { session: string; grants: string[] };
+    expect(laterCall.grants).toEqual([]);
+    expect(laterCall.session).not.toBe(firstSession);
+
+    // Disabling routing mode mid-session blocks active thread calls and cleans up owned session
+    await harness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+    await harness.behavior.setSettings({ mode: "off" });
+    const blocked = structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 }));
+    expect(blocked.isError).toBe(true);
+    expect(blocked.content[0]?.text).toMatch(/Off/i);
+  });
+
+  it("reports Linux degraded readiness accurately, gates only affected capabilities, and invalidates caches on generation change", async () => {
+    const degradedStatus = readyStatus({
+      platform: "linux",
+      version: "0.73.7",
+      daemonRunning: true,
+      ready: false,
+      health: {
+        overall: "degraded",
+        summary: "No display or AT-SPI bus reachable",
+        capabilities: { accessibility: false, capture: false, input: false },
+      },
+      endpoint: { kind: "host-configured", mode: "static", socketPath: "/tmp/cua-a.sock", generation: "gen-1" },
+      permissions: null,
+    });
+    const { harness, hostCalls } = await load({ status: degradedStatus });
+
+    const st = structured(await harness.behavior.callAgentTool("cua_status", {}));
+    expect(st.content[0]?.text).toContain("NOT ready");
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(true);
+    expect(structured(await harness.behavior.callAgentTool("cua_get_window_state", { pid: 4 })).isError).toBe(true);
+    // Health inspection diagnostics remain callable even while display capabilities are degraded
+    expect(structured(await harness.behavior.callAgentTool("cua_call", { tool: "health_report", arguments: {} })).isError).toBe(false);
+
+    // Wayland GNOME headless case: capture + AT-SPI + browser work, native OS pointer input blocked
+    const waylandPartial = readyStatus({
+      platform: "linux",
+      version: "0.73.7",
+      daemonRunning: true,
+      ready: false,
+      health: {
+        overall: "degraded",
+        summary: "RemoteDesktop portal consent unavailable",
+        capabilities: { accessibility: true, capture: true, input: false },
+      },
+      endpoint: { kind: "host-configured", mode: "on-demand", socketPath: "/tmp/cua-b.sock", generation: "gen-2" },
+      permissions: null,
+    });
+    const partial = await load({ status: waylandPartial });
+    expect(structured(await partial.harness.behavior.callAgentTool("cua_browser_navigate", { target_id: "t", tab_id: "1", url: "https://example.com" })).isError).toBe(false);
+    expect(structured(await partial.harness.behavior.callAgentTool("cua_get_window_state", { pid: 4 })).isError).toBe(false);
+    expect(structured(await partial.harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(true);
+
+    // Generation change invalidates liveSchemas and activeSessions
+    let currentGen = "gen-1";
+    let currentVer = "0.74.0";
+    const { bb: genBb, harness: genHarness } = createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: {},
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "laptop", status: "connected" }] },
+        providers: { list: async () => [{ id: "claude-code", displayName: "Claude Code", available: true }] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method }) => {
+        if (method === "status") {
+          return readyStatus({
+            platform: "linux",
+            version: currentVer,
+            ready: true,
+            permissions: null,
+            endpoint: { kind: "host-configured", mode: "on-demand", socketPath: "/tmp/cua.sock", generation: currentGen },
+          });
+        }
+        if (method === "listTools") {
+          return {
+            tools: [
+              {
+                name: "click",
+                description: "Click",
+                inputSchema: {
+                  type: "object",
+                  properties: currentGen === "gen-1" ? { pid: { type: "integer" }, gen1_only: { type: "string" } } : { pid: { type: "integer" } },
+                },
+              },
+            ],
+          };
+        }
+        if (method === "callTool") return { content: [{ type: "text", text: "ok" }], isError: false };
+        return {};
+      },
+    });
+    await plugin(genBb);
+    await genHarness.behavior.callAgentTool("cua_click", { pid: 1 });
+    await vi.waitFor(async () => {
+      const cfg = await genHarness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+      expect(Object.keys((cfg.tools.find((t) => t.name === "cua_click")?.inputSchema as { properties: object }).properties)).toContain("gen1_only");
+    });
+    currentGen = "gen-2";
+    await genHarness.behavior.callRpc("refreshStatus", { hostId: "host_9" });
+    const cfgAfter = await genHarness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+    expect(Object.keys((cfgAfter.tools.find((t) => t.name === "cua_click")?.inputSchema as { properties: object }).properties)).not.toContain("gen1_only");
+
+    expect(hostCalls.length).toBeGreaterThan(0);
+  });
+
+  it("serves accurate 0.73.7 first-turn schemas including new safe browser tools and excludes unsafe tools", async () => {
+    const { harness } = await load({ status: readyStatus({ platform: "linux", version: "0.73.7", ready: true, permissions: null }) });
+    const config = await harness.behavior.resolveAgentConfiguration(context("claude-code", "host_9"));
+    const toolNames = names(config);
+    expect(toolNames).toContain("cua_browser_select");
+    expect(toolNames).toContain("cua_browser_motion_policy");
+    expect(toolNames).not.toContain("cua_install_extension");
+    expect(toolNames).not.toContain("cua_run_script");
+    expect(toolNames).not.toContain("cua_run_steps");
+  });
 });

@@ -5,6 +5,99 @@ import { UPSTREAM_SCHEMAS } from "./upstream-schemas.generated.js";
 export const TOOL_GROUPS = ["desktop", "browser", "clipboard", "meta"] as const;
 export type ToolGroup = (typeof TOOL_GROUPS)[number];
 
+export type UpstreamToolPolicyGroup = ToolGroup | "denied";
+
+export interface UpstreamToolPolicy {
+  group: UpstreamToolPolicyGroup;
+  /** Whether a typed cua_<tool> exists in CATALOG; false means passthrough-only (via cua_call when enabled). */
+  typed: boolean;
+  /** Read-only / diagnostic or low-risk helper vs mutating/input. */
+  capability?: "read" | "input" | "capture" | "browser" | "clipboard" | "session" | "privileged";
+}
+
+/**
+ * Explicit allowlist and group ownership for every Cua Driver upstream tool.
+ * Unknown or denied tools fail closed across both typed tools and `cua_call`.
+ */
+export const UPSTREAM_TOOL_POLICY: Readonly<Record<string, UpstreamToolPolicy>> = {
+  // Desktop (typed)
+  list_apps: { group: "desktop", typed: true, capability: "read" },
+  list_windows: { group: "desktop", typed: true, capability: "read" },
+  launch_app: { group: "desktop", typed: true, capability: "input" },
+  get_window_state: { group: "desktop", typed: true, capability: "capture" },
+  get_desktop_state: { group: "desktop", typed: true, capability: "capture" },
+  get_screen_size: { group: "desktop", typed: true, capability: "read" },
+  get_accessibility_tree: { group: "desktop", typed: true, capability: "read" },
+  click: { group: "desktop", typed: true, capability: "input" },
+  double_click: { group: "desktop", typed: true, capability: "input" },
+  right_click: { group: "desktop", typed: true, capability: "input" },
+  drag: { group: "desktop", typed: true, capability: "input" },
+  type_text: { group: "desktop", typed: true, capability: "input" },
+  press_key: { group: "desktop", typed: true, capability: "input" },
+  hotkey: { group: "desktop", typed: true, capability: "input" },
+  set_value: { group: "desktop", typed: true, capability: "input" },
+  scroll: { group: "desktop", typed: true, capability: "input" },
+  invoke_menu: { group: "desktop", typed: true, capability: "input" },
+  set_window_frame: { group: "desktop", typed: true, capability: "input" },
+  bring_to_front: { group: "desktop", typed: true, capability: "input" },
+  verify_state: { group: "desktop", typed: true, capability: "read" },
+  zoom: { group: "desktop", typed: true, capability: "capture" },
+  // Desktop (passthrough via cua_call when passthroughTools enabled)
+  mouse_button_down: { group: "desktop", typed: false, capability: "input" },
+  mouse_button_up: { group: "desktop", typed: false, capability: "input" },
+  mouse_drag: { group: "desktop", typed: false, capability: "input" },
+  move_cursor: { group: "desktop", typed: false, capability: "input" },
+  parse_visual_regions: { group: "desktop", typed: false, capability: "read" },
+  // Browser (gated by browserTools across both typed and cua_call)
+  get_browser_state: { group: "browser", typed: true, capability: "browser" },
+  browser_prepare: { group: "browser", typed: true, capability: "browser" },
+  browser_navigate: { group: "browser", typed: true, capability: "browser" },
+  browser_click: { group: "browser", typed: true, capability: "browser" },
+  browser_type: { group: "browser", typed: true, capability: "browser" },
+  browser_pointer: { group: "browser", typed: true, capability: "browser" },
+  browser_dialog: { group: "browser", typed: true, capability: "browser" },
+  browser_download: { group: "browser", typed: true, capability: "browser" },
+  browser_set_input_files: { group: "browser", typed: true, capability: "browser" },
+  browser_select: { group: "browser", typed: true, capability: "browser" },
+  browser_motion_policy: { group: "browser", typed: true, capability: "browser" },
+  page: { group: "browser", typed: false, capability: "browser" },
+  // Clipboard (gated by clipboardTools across both typed and cua_call)
+  clipboard_read: { group: "clipboard", typed: true, capability: "clipboard" },
+  clipboard_write: { group: "clipboard", typed: true, capability: "clipboard" },
+  // Session / cursor / recording / diagnostics (gated by passthroughTools; session plugin-owned)
+  start_session: { group: "meta", typed: false, capability: "session" },
+  end_session: { group: "meta", typed: false, capability: "session" },
+  get_session: { group: "meta", typed: false, capability: "session" },
+  list_sessions: { group: "meta", typed: false, capability: "read" },
+  get_agent_cursor_state: { group: "meta", typed: false, capability: "read" },
+  set_agent_cursor_enabled: { group: "meta", typed: false, capability: "session" },
+  set_agent_cursor_theme: { group: "meta", typed: false, capability: "session" },
+  set_agent_cursor_motion: { group: "meta", typed: false, capability: "session" },
+  set_agent_cursor_badge: { group: "meta", typed: false, capability: "session" },
+  start_recording: { group: "meta", typed: false, capability: "session" },
+  stop_recording: { group: "meta", typed: false, capability: "session" },
+  get_recording_state: { group: "meta", typed: false, capability: "read" },
+  get_config: { group: "meta", typed: false, capability: "read" },
+  get_cursor_position: { group: "meta", typed: false, capability: "read" },
+  get_guide: { group: "meta", typed: false, capability: "read" },
+  health_report: { group: "meta", typed: false, capability: "read" },
+  check_permissions: { group: "meta", typed: false, capability: "read" },
+  check_for_update: { group: "meta", typed: false, capability: "read" },
+  // Denied privileged / unsafe / batch-bypass / deprecated tools (fail closed)
+  install_extension: { group: "denied", typed: false, capability: "privileged" },
+  install_ffmpeg: { group: "denied", typed: false, capability: "privileged" },
+  kill_app: { group: "denied", typed: false, capability: "privileged" },
+  parallel_mouse_drag: { group: "denied", typed: false, capability: "privileged" },
+  replay_trajectory: { group: "denied", typed: false, capability: "privileged" },
+  run_script: { group: "denied", typed: false, capability: "privileged" },
+  run_steps: { group: "denied", typed: false, capability: "privileged" },
+  set_config: { group: "denied", typed: false, capability: "privileged" },
+};
+
+export function classifyUpstreamTool(upstream: string): UpstreamToolPolicy | null {
+  return Object.prototype.hasOwnProperty.call(UPSTREAM_TOOL_POLICY, upstream) ? UPSTREAM_TOOL_POLICY[upstream]! : null;
+}
+
 /**
  * Arguments the plugin supplies itself. `session` carries the thread's Cua
  * session label, so an agent never names (or borrows) another thread's session.
@@ -172,6 +265,8 @@ export const CATALOG: readonly CatalogEntry[] = [
   tool("browser_dialog", "browser", "Inspect or resolve a JavaScript alert, confirm, or prompt dialog.", { pending: "Handling browser dialog", completed: "Handled browser dialog" }),
   tool("browser_download", "browser", "Trigger one download from a live page ref and save it inside an approved, existing absolute directory. Confirm the destination with the user.", { pending: "Downloading in browser", completed: "Downloaded in browser" }),
   tool("browser_set_input_files", "browser", "Attach explicit absolute local files to a live <input type=file> ref. Only upload files the user asked you to upload.", { pending: "Attaching files in browser", completed: "Attached files in browser" }),
+  tool("browser_select", "browser", "Select one option of a native HTML <select> ref on a bound tab.", { pending: "Selecting option in browser", completed: "Selected option in browser" }),
+  tool("browser_motion_policy", "browser", "Apply or clear prefers-reduced-motion media emulation on a bound driver-owned tab.", { pending: "Setting browser motion policy", completed: "Set browser motion policy" }),
   tool("clipboard_read", "clipboard", "List clipboard content types and optionally return the plain text.", { pending: "Reading clipboard", completed: "Read clipboard" }),
   tool("clipboard_write", "clipboard", "Replace the clipboard with text, an image file, or a file reference.", { pending: "Writing clipboard", completed: "Wrote clipboard" }),
   meta(

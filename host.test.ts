@@ -6,8 +6,10 @@ import {
   createCuaHostEntry,
   mapContent,
   parseDaemonGrants,
+  parseHealthReport,
   parsePermissions,
   parseUpdateCheck,
+  resolveHostEndpoint,
   type ExecResult,
 } from "./host.js";
 import type { McpChild } from "./src/mcp-client.js";
@@ -189,12 +191,48 @@ describe("parsePermissions / mapContent", () => {
     expect(parsePermissions(live)).toEqual({ accessibility: true, screenRecording: true, directCapture: "not_checked" });
   });
 
-  it("reads the grants a running daemon was started with", () => {
+  it("reads the grants a running daemon was started with and scopes by UID, PID, and socket", () => {
     expect(parseDaemonGrants("/bin/zsh\n/Applications/CuaDriver.app/Contents/MacOS/cua-driver serve --grant existing-profile\n")).toEqual([
       "existing-profile",
     ]);
     expect(parseDaemonGrants("/Applications/CuaDriver.app/Contents/MacOS/cua-driver serve\n")).toEqual([]);
     expect(parseDaemonGrants("/Applications/CuaDriver.app/Contents/MacOS/cua-driver mcp\n")).toBeNull();
+
+    const multiDaemonPs = [
+      "1000 111 /home/other/.local/bin/cua-driver serve --grant existing-profile",
+      "1002 222 /home/d/.local/bin/cua-driver serve",
+      "1002 333 /home/d/.local/bin/cua-driver serve --socket /tmp/isolated.sock --grant existing-profile",
+    ].join("\n");
+    // Scoped to default endpoint for uid 1002 -> rejects foreign uid 1000 and custom-socket daemon 333
+    expect(parseDaemonGrants(multiDaemonPs, { uid: 1002, socketPath: null })).toEqual([]);
+    // Scoped to custom socket for uid 1002 -> returns only that socket daemon's grants
+    expect(parseDaemonGrants(multiDaemonPs, { uid: 1002, socketPath: "/tmp/isolated.sock", pid: 333 })).toEqual([
+      "existing-profile",
+    ]);
+    // Foreign UID only -> fails closed (null)
+    expect(parseDaemonGrants("1000 111 cua-driver serve --grant existing-profile\n", { uid: 1002, socketPath: null })).toBeNull();
+    // Ambiguous multiple daemons matching default socket without PID -> fails closed (null)
+    expect(
+      parseDaemonGrants("1002 10 cua-driver serve --grant existing-profile\n1002 11 cua-driver serve\n", { uid: 1002, socketPath: null }),
+    ).toBeNull();
+  });
+
+  it("parses Linux health_report JSON cleanly without side effects", () => {
+    const degraded = parseHealthReport(
+      JSON.stringify({
+        overall: "degraded",
+        checks: [
+          { name: "ax_capability", status: "fail", message: "No org.a11y.Bus" },
+          { name: "screen_capture_capability", status: "fail", message: "No capture backend" },
+          { name: "wayland_backend", status: "fail", message: "No compositor" },
+        ],
+      }),
+    );
+    expect(degraded).toMatchObject({
+      overall: "degraded",
+      capabilities: { accessibility: false, capture: false, input: false },
+    });
+    expect(parseHealthReport("not json")).toBeNull();
   });
 
   it("reads check-update and reports nothing for an unreadable answer", () => {
@@ -381,5 +419,154 @@ describe("cua host entry", () => {
     expect(result.output).toMatch(/Approve the macOS prompts/);
     expect(exec).toHaveBeenCalledWith("/Users/test/.local/bin/cua-driver", ["permissions", "grant"], expect.any(Number));
     await harness.experimental_dispose();
+  });
+
+  it("enforces plugin-owned session and blocked tools at the host boundary and disconnects when grants shrink", async () => {
+    const server = fakeMcpServer([
+      { name: "click", inputSchema: { type: "object", properties: { session: { type: "string" }, pid: {} } } },
+      { name: "list_apps", inputSchema: { type: "object", properties: {} } },
+    ]);
+    const { entry, spawnMcp } = deps({ server });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    // Overrides any spoofed session in arguments with plugin-owned session
+    await harness.experimental_call("callTool", {
+      name: "click",
+      arguments: { pid: 1, session: "spoofed-session" },
+      session: "bb-owned",
+      grants: [],
+    });
+    expect(server.calls.at(-1)).toEqual({ name: "click", arguments: { pid: 1, session: "bb-owned" } });
+
+    // Strips spoofed session even when no session is provided
+    await harness.experimental_call("callTool", {
+      name: "list_apps",
+      arguments: { session: "spoofed-session" },
+      grants: [],
+    });
+    expect(server.calls.at(-1)).toEqual({ name: "list_apps", arguments: {} });
+
+    // Blocks privileged tools at host boundary
+    await expect(
+      harness.experimental_call("callTool", { name: "install_extension", arguments: { name: "perception" }, grants: [] }),
+    ).rejects.toThrow(/security policy/i);
+    await expect(
+      harness.experimental_call("callTool", { name: "run_script", arguments: { script: "return 1" }, grants: [] }),
+    ).rejects.toThrow(/security policy/i);
+
+    // Growing and shrinking grants both rotate the MCP client cleanly
+    await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: ["existing-profile"] });
+    await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    expect(spawnMcp).toHaveBeenCalledTimes(3);
+    await harness.experimental_dispose();
+  });
+
+  it("probes Linux health_report without side effects and supports host-owned on-demand endpoints", async () => {
+    expect(() => resolveHostEndpoint({ platform: "linux", env: { BB_CUA_ENDPOINT_MODE: "on-demand" } })).toThrow(/BB_CUA_RUNTIME_HELPER/);
+    expect(resolveHostEndpoint({ platform: "linux", env: {} })).toEqual({
+      kind: "default",
+      mode: "default",
+      socketPath: null,
+      helperBin: null,
+    });
+
+    const helperBin = "/usr/local/libexec/bb-cua-runtime";
+    let helperRunning = false;
+    let helperGeneration = "gen-1";
+    const server = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === helperBin) {
+        if (args[0] === "status") {
+          return {
+            code: 0,
+            stdout: JSON.stringify(
+              helperRunning
+                ? { active: true, socketPath: "/run/user/1002/bb-cua/cua.sock", pid: 4444, generation: helperGeneration }
+                : { active: false },
+            ),
+            stderr: "",
+          };
+        }
+        if (args[0] === "ensure") {
+          helperRunning = true;
+          return {
+            code: 0,
+            stdout: JSON.stringify({ socketPath: "/run/user/1002/bb-cua/cua.sock", pid: 4444, generation: helperGeneration }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "release") {
+          helperRunning = false;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+      }
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) return { code: 0, stdout: "socket: /run/user/1002/bb-cua/cua.sock\npid: 4444\n", stderr: "" };
+      if (args.includes("health_report")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            overall: "ok",
+            checks: [
+              { name: "ax_capability", status: "pass" },
+              { name: "screen_capture_capability", status: "pass" },
+              { name: "wayland_backend", status: "pass" },
+            ],
+          }),
+          stderr: "",
+        };
+      }
+      if (args.includes("check-update")) return { code: 0, stdout: JSON.stringify({ latest_version: "0.73.7", update_available: false }), stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    });
+
+    const { entry, spawnMcp } = deps({
+      platform: "linux",
+      uid: 1002,
+      env: {
+        PATH: "/usr/bin",
+        HOME: "/home/d",
+        BB_CUA_ENDPOINT_MODE: "on-demand",
+        BB_CUA_RUNTIME_HELPER: helperBin,
+      },
+      fileExists: async (p) => p === "/home/d/.local/bin/cua-driver",
+      homeDir: "/home/d",
+      exec,
+      server,
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    // Status probe NEVER triggers helper ensure
+    const standby = await harness.experimental_call("status", { probeDaemon: true });
+    expect(standby).toMatchObject({
+      installed: true,
+      daemonRunning: false,
+      ready: false,
+      endpoint: { kind: "host-configured", mode: "on-demand" },
+    });
+    expect(exec).not.toHaveBeenCalledWith(helperBin, expect.arrayContaining(["ensure"]), expect.any(Number));
+
+    // Actual tool call triggers ensure and passes --socket to cua-driver mcp
+    await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    expect(exec).toHaveBeenCalledWith(helperBin, expect.arrayContaining(["ensure"]), expect.any(Number));
+    expect(spawnMcp).toHaveBeenCalledWith("/home/d/.local/bin/cua-driver", ["mcp", "--socket", "/run/user/1002/bb-cua/cua.sock"]);
+
+    // Active status runs health_report with --socket and reports ready=true
+    const activeStatus = await harness.experimental_call("status", { probeDaemon: true });
+    expect(activeStatus).toMatchObject({
+      daemonRunning: true,
+      ready: true,
+      health: { overall: "ok" },
+      endpoint: { generation: "gen-1", socketPath: "/run/user/1002/bb-cua/cua.sock" },
+    });
+
+    // Generation change invalidates stale MCP connection and reconnects
+    helperGeneration = "gen-2";
+    await harness.experimental_call("callTool", { name: "list_apps", arguments: {}, grants: [] });
+    expect(spawnMcp).toHaveBeenCalledTimes(2);
+
+    // Dispose releases only the owned on-demand runtime
+    await harness.experimental_dispose();
+    expect(exec).toHaveBeenCalledWith(helperBin, expect.arrayContaining(["release"]), expect.any(Number));
   });
 });
