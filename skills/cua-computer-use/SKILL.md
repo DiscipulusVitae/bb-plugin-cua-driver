@@ -29,9 +29,10 @@ postconditions.
   `cua_browser_prepare({pid,window_id,strategy:{kind:'existing_profile'},delivery_mode:'background',allow_launch:false})`
   and bind the exact authorized tab from that selected window. This VPS lane stays background-only.
   After owner handoff or session expiry, attach/bind again with fresh state.
-- `chrome_devtools` is persistent Chrome tab transport, not native CUA. Use exact targets; create
-  or close only owned smoke fixtures with existing `new_page` / `close_page` tools. Ordinary GUI
-  work does not have to use a fixture. Normal whole-window X is a Developer action supervised by
+- `chrome_devtools` is persistent Chrome tab transport, not native CUA. Use exact authorized
+  targets. For smoke tests, use the existing `new_page` / `close_page` tools and create or close
+  only owned fixtures; ordinary browser tasks follow the `agent-browser` skill. Normal whole-window X
+  is a Developer action supervised by
   the operator, not an agent close command.
 
 See the [agent-browser VPS owner-status contract](https://github.com/DiscipulusVitae/agent-wrappers/blob/main/src/agent_wrappers/skills/agent-browser/SKILL.md#required-vps-owner-status-preflight) and [VPS runbook PR #75](https://github.com/DiscipulusVitae/vps/pull/75), reviewed at HEAD `d8110b8cba5d2a24c48f6000aec1a112b63b3ea1`.
