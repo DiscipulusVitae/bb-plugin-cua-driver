@@ -1045,4 +1045,136 @@ describe("cua-driver server", () => {
     expect((await harness.behavior.runCli(["grant", "--host", "host_9"])).exitCode).toBe(0);
     expect(rpcCalls).toEqual(expect.arrayContaining(["install", "grantPermissions"]));
   });
+
+  it("enforces V11 authorized-host signedInBrowserProfiles revocation (including page & CLI), blocks desktop input, and never replays mutations", async () => {
+    const dispatched: Array<{ name: string; grants: string[]; session?: string }> = [];
+    let simulateEndedSessionOnce = false;
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { mode: "cua-everywhere", signedInBrowserProfiles: true, passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_ag", providerId: "acp-antigravity" }), environmentId: "env_ag" }) },
+        environments: { get: async () => ({ id: "env_ag", hostId: "host_ag" }) },
+        hosts: { list: async () => [{ id: "host_ag", name: "vps", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") {
+          return readyStatus({
+            platform: "linux",
+            version: "0.73.7",
+            daemonRunning: true,
+            ready: true,
+            endpoint: {
+              kind: "host-configured",
+              mode: "authorized-host",
+              socketPath: "/run/user/1002/bb-cua-agent-chrome/g1/cua.sock",
+              generation: "g1",
+              supportsExistingProfileGrant: true,
+            },
+          });
+        }
+        if (method === "callTool") {
+          const call = input as { name: string; grants: string[]; session?: string };
+          dispatched.push({ name: call.name, grants: call.grants, session: call.session });
+          if (simulateEndedSessionOnce) {
+            simulateEndedSessionOnce = false;
+            return { content: [{ type: "text", text: "Unknown session label" }], isError: true };
+          }
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        if (method === "disconnect") {
+          dispatched.push({ name: "disconnect", grants: [] });
+          return { disconnected: true };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    // Blocks desktop click & foreground prepare on authorized-host across typed, passthrough, and CLI
+    await harness.behavior.resolveAgentConfiguration({ ...context("acp-antigravity", "host_ag"), thread: { id: "thr_ag", title: null, parentThreadId: null, sourceThreadId: null } });
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 9001 }, { threadId: "thr_ag" })).isError).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool("cua_call", { tool: "hotkey", arguments: { keys: ["Ctrl", "l"] } }, { threadId: "thr_ag" }),
+      ).isError,
+    ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_browser_prepare",
+          { pid: 9001, window_id: 1, delivery_mode: "foreground", strategy: { kind: "existing_profile" } },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_browser_pointer",
+          { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_call",
+          { tool: "browser_pointer", arguments: { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" } },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect((await harness.behavior.runCli(["call", "browser_pointer", '{"target_id":"bt-1","tab_id":"tab-1","action":"scroll","delivery_mode":"foreground"}'])).exitCode).toBe(1);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool(
+          "cua_browser_prepare",
+          { pid: 9001, window_id: 1, allow_launch: true, strategy: { kind: "existing_profile" } },
+          { threadId: "thr_ag" },
+        ),
+      ).isError,
+    ).toBe(true);
+    expect(
+      structured(
+        await harness.behavior.callAgentTool("cua_call", { tool: "page", arguments: { pid: 9001 } }, { threadId: "thr_ag" }),
+      ).isError,
+    ).toBe(true);
+
+    // Prepare with signedInBrowserProfiles=true succeeds
+    const prep = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_prepare",
+        { pid: 9001, window_id: 1, strategy: { kind: "existing_profile" } },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(prep.isError).toBe(false);
+
+    // Never auto-retries targeted browser_type across ended session on authorized-host
+    simulateEndedSessionOnce = true;
+    const typeBeforeCount = dispatched.filter((d) => d.name === "browser_type").length;
+    const failedType = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_type",
+        { target_id: "bt-1", tab_id: "tab-1", ref: "p1:0", text: "no-replay" },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(failedType.isError).toBe(true);
+    expect(dispatched.filter((d) => d.name === "browser_type").length).toBe(typeBeforeCount + 1);
+
+    // Disabling signedInBrowserProfiles revokes prepared session, disconnects host, and blocks cua_call `page` + operator CLI `page`
+    await harness.behavior.setSettings({ signedInBrowserProfiles: false });
+    await vi.waitFor(() => expect(dispatched.some((d) => d.name === "disconnect")).toBe(true));
+    expect(
+      structured(await harness.behavior.callAgentTool("cua_call", { tool: "page", arguments: { pid: 9001 } }, { threadId: "thr_ag" })).isError,
+    ).toBe(true);
+    expect((await harness.behavior.runCli(["call", "page", '{"pid":9001}'])).exitCode).toBe(1);
+    expect((await harness.behavior.runCli(["call", "browser_prepare", '{"strategy":{"kind":"existing_profile"}}'])).exitCode).toBe(1);
+  });
 });

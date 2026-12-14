@@ -118,6 +118,67 @@ export function upstreamSchemaAcceptsSession(upstream: string): boolean {
  */
 export const PLUGIN_MANAGED_ARGUMENTS: readonly string[] = ["session"];
 
+/**
+ * Browser tools that operate on a minted `(target_id, tab_id)` capability (as opposed to `browser_prepare`
+ * or `get_browser_state` bind mode) and must never replay blindly across shared-Chrome owner handoffs.
+ */
+export const TARGETED_BROWSER_TOOLS: ReadonlySet<string> = new Set([
+  "browser_navigate",
+  "browser_click",
+  "browser_type",
+  "browser_pointer",
+  "browser_dialog",
+  "browser_download",
+  "browser_set_input_files",
+  "browser_select",
+  "browser_motion_policy",
+]);
+
+/**
+ * Enforces P0 shared-profile discipline on `authorized-host` endpoints across typed tools, `cua_call`, and CLI:
+ * allows typed background browser_* tools and read-only desktop discovery; rejects desktop input/capture,
+ * foreground overrides, unbound legacy `page`, and isolated launches on the shared Chrome (agent) endpoint.
+ */
+export function checkAuthorizedHostToolRestriction(upstream: string, args: Record<string, unknown>): string | null {
+  const policy = classifyUpstreamTool(upstream);
+  if (policy === null || policy.group === "denied") {
+    return `Tool ${upstream} is blocked by Computer Use security policy.`;
+  }
+  if (policy.group === "desktop" && (policy.capability === "input" || policy.capability === "capture")) {
+    return `Desktop input, capture, and window-foreground tool "${upstream}" is blocked on authorized shared Chrome endpoints; use get_browser_state and typed background browser tools instead.`;
+  }
+  if (upstream === "page") {
+    return 'Legacy "page" tool is blocked on authorized shared Chrome endpoints because it cannot enforce exact tab provenance; use get_browser_state and typed background browser tools instead.';
+  }
+  if (args.delivery_mode !== undefined && args.delivery_mode !== "background") {
+    return `Delivery mode "${String(args.delivery_mode)}" is blocked on authorized shared Chrome endpoints; only background delivery is allowed.`;
+  }
+  if (args.foreground_fallback === true) {
+    return "foreground_fallback is blocked on authorized shared Chrome endpoints.";
+  }
+  if (upstream === "browser_prepare") {
+    if (typeof args.pid !== "number" || typeof args.window_id !== "number") {
+      return "browser_prepare on authorized-host requires the exact canonical Chrome (agent) pid and window_id.";
+    }
+    if (args.allow_launch === true || args.profile !== undefined) {
+      return 'Isolated browser launch (allow_launch / profile) is blocked on authorized-host shared Chrome endpoints; use strategy { kind: "existing_profile" } or switch the host to on-demand mode for isolated launches.';
+    }
+    if (
+      typeof args.strategy !== "object" ||
+      args.strategy === null ||
+      Array.isArray(args.strategy) ||
+      (args.strategy as { kind?: unknown }).kind !== "existing_profile" ||
+      Object.keys(args.strategy).some((key) => key !== "kind")
+    ) {
+      return 'Only strategy { kind: "existing_profile" } is allowed for browser_prepare on authorized-host shared Chrome endpoints.';
+    }
+  }
+  if (upstream === "get_browser_state" && args.target_id === undefined && (typeof args.pid !== "number" || typeof args.window_id !== "number")) {
+    return "get_browser_state bind mode requires the exact canonical Chrome (agent) pid and window_id.";
+  }
+  return null;
+}
+
 export interface CatalogEntry {
   name: string;
   /** The Cua Driver tool this forwards to; null for the plugin's own meta tools. */

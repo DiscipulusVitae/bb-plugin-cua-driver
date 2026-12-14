@@ -4,7 +4,9 @@ import {
   CATALOG,
   CATALOG_BY_NAME,
   PLUGIN_MANAGED_ARGUMENTS,
+  TARGETED_BROWSER_TOOLS,
   advertisedSchema,
+  checkAuthorizedHostToolRestriction,
   classifyUpstreamTool,
   overridableSchema,
   toolNamesForGroups,
@@ -144,6 +146,11 @@ function missingMacPermissions(status: DriverStatus): string[] {
   return missing;
 }
 
+function isHelperStandby(status: DriverStatus | null | undefined): boolean {
+  const mode = status?.endpoint?.mode;
+  return (mode === "on-demand" || mode === "authorized-host") && status?.daemonRunning === false && status?.health?.overall === "standby";
+}
+
 function readinessLine(status: DriverStatus | null): string {
   if (status === null) {
     return `Cua Driver readiness on this machine is unknown; call cua_status before the first desktop action. Setup: ${SETTINGS_PATH}`;
@@ -156,8 +163,12 @@ function readinessLine(status: DriverStatus | null): string {
       `macOS permissions are missing or unconfirmed: ${missing.join(", ")}. Open ${SETTINGS_PATH}, expand this machine, and select Grant macOS permissions.`,
     );
   }
-  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false && status.health?.overall === "standby") {
-    parts.push("On-demand CUA runtime is idle (starts automatically on the first CUA tool call).");
+  if (isHelperStandby(status)) {
+    parts.push(
+      status.endpoint?.mode === "authorized-host"
+        ? "Authorized Chrome (agent) CUA runtime is idle (starts automatically on the first CUA tool call)."
+        : "On-demand CUA runtime is idle (starts automatically on the first CUA tool call).",
+    );
   } else if (status.health?.overall === "unavailable" || status.health?.overall === "degraded" || status.ready === false) {
     parts.push(
       `Computer Use is NOT ready (${status.health?.summary ?? "runtime health degraded"}). Run \`bb cua status\` or open ${SETTINGS_PATH}.`,
@@ -187,7 +198,7 @@ function setupGuidance(status: DriverStatus, hostId: string, upstream?: string):
       `CLI alternative: \`bb cua grant --host ${hostId}\`. Retry the tool after the checklist shows Ready.`,
     ].join("\n\n");
   }
-  if (status.endpoint?.mode === "on-demand" && status.daemonRunning === false && status.health?.overall === "standby") {
+  if (isHelperStandby(status)) {
     return null;
   }
   if (status.health !== undefined && status.health !== null && status.health.overall === "unavailable") {
@@ -416,6 +427,12 @@ export default async function plugin(bb: BbPluginApi) {
   function applySettingsTransition(prev: SettingsSnapshot, next: SettingsSnapshot): void {
     if (prev.signedInBrowserProfiles && !next.signedInBrowserProfiles) {
       endSessionsMatching((_tid, s) => s.usedExistingProfile, true);
+      for (const [hostId, cached] of statusCache) {
+        if (cached.endpoint?.mode === "authorized-host") {
+          forgetHostSessions(hostId);
+          void host.call("disconnect", null, { hostId }).catch(() => undefined);
+        }
+      }
     }
     if (prev.browserTools && !next.browserTools) {
       const disconnectNeeded = [...activeSessions.values()].some((s) => s.usedExistingProfile);
@@ -610,6 +627,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (toolPolicy.group === "clipboard" && !snapshot.clipboardTools) {
       return "Clipboard tools are disabled in Computer Use settings.";
     }
+    if (options.hostId !== undefined && statusCache.get(options.hostId)?.endpoint?.mode === "authorized-host") {
+      const restricted = checkAuthorizedHostToolRestriction(upstream, args);
+      if (restricted !== null) return restricted;
+      if (!snapshot.signedInBrowserProfiles && upstream === "page") {
+        return `Signed-in browser profiles are turned off; "${upstream}" cannot inspect the shared browser without explicit approval.`;
+      }
+    }
     if (options.threadId !== undefined) {
       const session = activeSessions.get(options.threadId);
       if (session?.usedExistingProfile && !snapshot.signedInBrowserProfiles && toolPolicy.group === "browser") {
@@ -661,6 +685,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const result = await sendAuthorized(currentSession.label);
     if (!isEndedSessionFailure(result)) return result;
+    const isAuthorizedHost = statusCache.get(hostId)?.endpoint?.mode === "authorized-host";
+    const isTargetedBrowser =
+      TARGETED_BROWSER_TOOLS.has(name) ||
+      (name === "get_browser_state" && typeof cleanArgs.target_id === "string") ||
+      name === "page";
+    if (isAuthorizedHost && isTargetedBrowser) {
+      return result;
+    }
     // The driver ended this thread's session (for example after an idle
     // disconnect); a fresh label starts a new one. Retry exactly once after re-checking policy.
     activeSessions.delete(options.threadId);
@@ -761,7 +793,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const cachedStatus = statusCache.get(hostId);
         let rawTools: ReadonlyArray<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
-        if (cachedStatus?.endpoint?.mode === "on-demand" && cachedStatus.daemonRunning === false && cachedStatus.health?.overall === "standby") {
+        if (isHelperStandby(cachedStatus)) {
           rawTools = Object.entries(UPSTREAM_SCHEMAS).map(([name, schema]) => ({
             name,
             description: CATALOG_BY_NAME.get(`cua_${name}`)?.description ?? `${name} (bundled ${UPSTREAM_DRIVER_VERSION})`,

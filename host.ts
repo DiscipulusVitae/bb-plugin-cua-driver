@@ -22,7 +22,14 @@ import {
   type ToolCallResult,
   type ToolContentPart,
 } from "./src/contract.js";
-import { PLUGIN_MANAGED_ARGUMENTS, classifyUpstreamTool, schemaAcceptsSession, upstreamSchemaAcceptsSession } from "./src/catalog.js";
+import {
+  PLUGIN_MANAGED_ARGUMENTS,
+  TARGETED_BROWSER_TOOLS,
+  checkAuthorizedHostToolRestriction,
+  classifyUpstreamTool,
+  schemaAcceptsSession,
+  upstreamSchemaAcceptsSession,
+} from "./src/catalog.js";
 import { McpStdioClient, type McpChild, type McpContentPart } from "./src/mcp-client.js";
 
 export const PLUGIN_VERSION = "0.3.0";
@@ -97,10 +104,15 @@ function safeAbsoluteEndpointPath(raw: string | undefined, platform: NodeJS.Plat
   return trimmed.startsWith("/") ? trimmed : null;
 }
 
+export function isHelperEndpointMode(mode: DriverEndpoint["mode"]): boolean {
+  return mode === "on-demand" || mode === "authorized-host";
+}
+
 /**
  * Host-owned endpoint resolution. Reads only host-worker environment configuration
  * (never agent arguments or client RPC inputs) so `dhost`/macOS/Windows/GUI Linux
- * remain default unless an explicit host socket or on-demand helper is configured.
+ * remain default unless an explicit host socket or helper endpoint is configured.
+ * Unknown `BB_CUA_ENDPOINT_MODE` values fail closed instead of falling back to default.
  */
 export function resolveHostEndpoint(
   deps: Pick<HostDependencies, "platform" | "env">,
@@ -126,6 +138,45 @@ export function resolveHostEndpoint(
       socketPath,
       helperBin,
       supportsExistingProfileGrant: false,
+    };
+  }
+  if (modeRaw === "authorized-host") {
+    if (helperBin === null) {
+      throw new Error("BB_CUA_ENDPOINT_MODE=authorized-host requires BB_CUA_RUNTIME_HELPER to be an absolute path.");
+    }
+    return {
+      kind: "host-configured",
+      mode: "authorized-host",
+      socketPath,
+      helperBin,
+      supportsExistingProfileGrant: true,
+    };
+  }
+  if (modeRaw === "static") {
+    if (socketPath === null) {
+      throw new Error("BB_CUA_ENDPOINT_MODE=static requires BB_CUA_SOCKET to be an absolute path.");
+    }
+    return {
+      kind: "host-configured",
+      mode: "static",
+      socketPath,
+      helperBin: null,
+      supportsExistingProfileGrant: false,
+    };
+  }
+  if (deps.env.BB_CUA_ENDPOINT_MODE !== undefined && modeRaw !== "default") {
+    throw new Error(`Unsupported BB_CUA_ENDPOINT_MODE value: ${modeRaw && modeRaw.length > 0 ? modeRaw : "<empty>"}.`);
+  }
+  if (modeRaw === "default") {
+    if (socketPath !== null) {
+      throw new Error("BB_CUA_ENDPOINT_MODE=default cannot be combined with BB_CUA_SOCKET.");
+    }
+    return {
+      kind: "default",
+      mode: "default",
+      socketPath: null,
+      helperBin: null,
+      supportsExistingProfileGrant: true,
     };
   }
   if (socketPath !== null) {
@@ -428,13 +479,31 @@ interface OwnedRuntimeLease {
   readonly pid: number;
   readonly generation: string;
   readonly startTimeTicks: string | null;
+  readonly ownerMode?: string | null;
+  readonly ownerGeneration?: string | null;
+  readonly chromePid?: number | null;
+  readonly allowedWindowIds?: readonly number[] | null;
+}
+
+interface AuthorizedTargetBinding {
+  readonly sessionKey: string;
+  readonly ownerGeneration: string;
+  readonly chromePid: number;
+  readonly windowId: number;
+  readonly targetId: string;
+  readonly discoveredTabIds: Set<string>;
+  readonly tabIds: Set<string>;
+}
+
+function authorizedTargetBindingKey(sessionKey: string, targetId: string): string {
+  return JSON.stringify([sessionKey, targetId]);
 }
 
 class NonRetryableHostError extends Error {}
 
 type HelperStatusResult =
   | { readonly status: "idle" }
-  | { readonly status: "recoverable_orphan"; readonly summary: string }
+  | { readonly status: "recoverable_orphan"; readonly summary: string; readonly ownerGeneration?: string | null }
   | { readonly status: "busy"; readonly summary: string }
   | {
       readonly status: "active";
@@ -443,6 +512,10 @@ type HelperStatusResult =
       readonly socketPath: string;
       readonly pid: number;
       readonly generation: string;
+      readonly ownerMode?: string | null;
+      readonly ownerGeneration?: string | null;
+      readonly chromePid?: number | null;
+      readonly allowedWindowIds?: readonly number[] | null;
     }
   | { readonly status: "error"; readonly summary: string };
 
@@ -477,7 +550,20 @@ export function createCuaHostEntry(deps: HostDependencies) {
   let connectedGeneration: string | null = null;
   let connectedPid: number | null = null;
   let connectedStartTimeTicks: string | null = null;
+  let connectedChromeOwnerGen: string | null = null;
+  let connectedChromePid: number | null = null;
+  let connectedAllowedWindowIds: readonly number[] | null = null;
+  const authorizedTargetBindings = new Map<string, AuthorizedTargetBinding>();
+  const authorizedSessionsUsedExistingProfile = new Set<string>();
   let connectEpoch = 0;
+
+  function resetAuthorizedSessionState(): void {
+    connectedChromeOwnerGen = null;
+    connectedChromePid = null;
+    connectedAllowedWindowIds = null;
+    authorizedTargetBindings.clear();
+    authorizedSessionsUsedExistingProfile.clear();
+  }
   let externalDisconnectEpoch = 0;
   let ownedLease: OwnedRuntimeLease | null = null;
   let lastReleaseError: string | null = null;
@@ -508,46 +594,64 @@ export function createCuaHostEntry(deps: HostDependencies) {
     return next;
   }
 
+  function parseOwnerAnchor(parsed: Record<string, unknown>): {
+    ownerMode: string | null;
+    ownerGeneration: string | null;
+    chromePid: number | null;
+    allowedWindowIds: number[] | null;
+  } {
+    const ownerMode = typeof parsed.ownerMode === "string" && parsed.ownerMode.trim().length > 0 ? parsed.ownerMode.trim() : null;
+    const ownerGeneration =
+      typeof parsed.ownerGeneration === "string" && parsed.ownerGeneration.trim().length > 0 ? parsed.ownerGeneration.trim() : null;
+    const chromePid = typeof parsed.chromePid === "number" && Number.isInteger(parsed.chromePid) && parsed.chromePid > 0 ? parsed.chromePid : null;
+    const allowedWindowIds = Array.isArray(parsed.allowedWindowIds)
+      ? parsed.allowedWindowIds.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0)
+      : null;
+    return { ownerMode, ownerGeneration, chromePid, allowedWindowIds };
+  }
+
   async function inspectHelperStatus(endpoint: ResolvedHostEndpoint): Promise<HelperStatusResult> {
     if (endpoint.helperBin === null) {
-      return { status: "error", summary: "On-demand CUA endpoint has no runtime helper configured." };
+      return { status: "error", summary: "Host-configured CUA endpoint has no runtime helper configured." };
     }
     const res = await deps.exec(endpoint.helperBin, ["status", "--owner", hostOwnerId], PROBE_TIMEOUT_MS).catch(
       (error: unknown): ExecResult => ({ code: null, stdout: "", stderr: error instanceof Error ? error.message : String(error) }),
     );
     if (res.code !== 0) {
       const detail = res.stderr.trim() || res.stdout.trim() || (res.code === null ? "exec failed" : `exit ${String(res.code)}`);
-      return { status: "error", summary: `On-demand CUA runtime helper status failed: ${detail}` };
+      return { status: "error", summary: `CUA runtime helper status failed: ${detail}` };
     }
     let parsed: Record<string, unknown>;
     try {
       const raw: unknown = JSON.parse(res.stdout);
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-        return { status: "error", summary: "On-demand CUA runtime helper status returned non-object JSON." };
+        return { status: "error", summary: "CUA runtime helper status returned non-object JSON." };
       }
       parsed = raw as Record<string, unknown>;
     } catch {
-      return { status: "error", summary: "On-demand CUA runtime helper status returned invalid JSON." };
+      return { status: "error", summary: "CUA runtime helper status returned invalid JSON." };
     }
     if (typeof parsed.active !== "boolean") {
-      return { status: "error", summary: "On-demand CUA runtime helper status missing boolean active field." };
+      return { status: "error", summary: "CUA runtime helper status missing boolean active field." };
     }
     const rawState = typeof parsed.state === "string" ? parsed.state.trim() : null;
-    if (rawState === "error") {
-      const msg = typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error.trim() : "On-demand CUA runtime helper reported error.";
+    const anchor = parseOwnerAnchor(parsed);
+    if (rawState === "error" || rawState === "unavailable") {
+      const msg = typeof parsed.error === "string" && parsed.error.trim().length > 0 ? parsed.error.trim() : "CUA runtime helper reported error.";
       return { status: "error", summary: msg };
     }
     if (rawState === "recoverable_orphan") {
       return {
         status: "recoverable_orphan",
         summary: "Previous CUA runtime owner exited; runtime will recover automatically on the next CUA tool call.",
+        ownerGeneration: anchor.ownerGeneration,
       };
     }
     if (rawState === "busy") {
       const ownerLabel = typeof parsed.ownerId === "string" && parsed.ownerId.trim().length > 0 ? parsed.ownerId.trim() : "another owner";
       return {
         status: "busy",
-        summary: `On-demand CUA runtime is busy under ${ownerLabel}.`,
+        summary: `CUA runtime is busy under ${ownerLabel}.`,
       };
     }
     if (!parsed.active) {
@@ -561,16 +665,36 @@ export function createCuaHostEntry(deps: HostDependencies) {
     if (ownerId === null || leaseId === null || socketPath === null || pid === null || generation === null) {
       return {
         status: "error",
-        summary: "On-demand CUA runtime helper active status is missing mandatory ownerId, leaseId, socketPath, pid, or generation.",
+        summary: "CUA runtime helper active status is missing mandatory ownerId, leaseId, socketPath, pid, or generation.",
+      };
+    }
+    if (
+      endpoint.mode === "authorized-host" &&
+      (anchor.ownerGeneration === null || anchor.chromePid === null || anchor.allowedWindowIds === null || anchor.allowedWindowIds.length === 0)
+    ) {
+      return {
+        status: "error",
+        summary: "Authorized Chrome CUA helper active status missing canonical chromePid, ownerGeneration, or allowedWindowIds.",
       };
     }
     if (ownerId !== hostOwnerId) {
       return {
         status: "busy",
-        summary: `On-demand CUA runtime active status belongs to a different owner (${ownerId}).`,
+        summary: `CUA runtime active status belongs to a different owner (${ownerId}).`,
       };
     }
-    return { status: "active", ownerId, leaseId, socketPath, pid, generation };
+    return {
+      status: "active",
+      ownerId,
+      leaseId,
+      socketPath,
+      pid,
+      generation,
+      ownerMode: anchor.ownerMode,
+      ownerGeneration: anchor.ownerGeneration,
+      chromePid: anchor.chromePid,
+      allowedWindowIds: anchor.allowedWindowIds,
+    };
   }
 
   async function releaseLeaseNow(helperBin: string, targetLease: OwnedRuntimeLease): Promise<void> {
@@ -668,12 +792,12 @@ export function createCuaHostEntry(deps: HostDependencies) {
     });
   }
 
-  async function ensureOnDemandLeaseLocked(
+  async function ensureHelperLeaseLocked(
     endpoint: ResolvedHostEndpoint,
     options: { allowOnDemandStart: boolean; entryExternalEpoch: number },
   ): Promise<OwnedRuntimeLease> {
     if (endpoint.helperBin === null) {
-      throw new NonRetryableHostError("On-demand CUA endpoint has no runtime helper configured.");
+      throw new NonRetryableHostError("Host-configured CUA endpoint has no runtime helper configured.");
     }
     if (externalDisconnectEpoch !== options.entryExternalEpoch) {
       throw new NonRetryableHostError("Cua Driver connection was disconnected or revoked while connecting.");
@@ -698,7 +822,8 @@ export function createCuaHostEntry(deps: HostDependencies) {
         ownedLease.leaseId !== status.leaseId ||
         ownedLease.socketPath !== status.socketPath ||
         ownedLease.pid !== status.pid ||
-        ownedLease.generation !== status.generation
+        ownedLease.generation !== status.generation ||
+        (endpoint.mode === "authorized-host" && ownedLease.ownerGeneration !== status.ownerGeneration)
       ) {
         const staleLease = ownedLease;
         await releaseLeaseNow(endpoint.helperBin, staleLease).catch(() => undefined);
@@ -707,7 +832,13 @@ export function createCuaHostEntry(deps: HostDependencies) {
           `On-demand CUA lease mismatch (owned ${staleLease.leaseId}/${staleLease.generation}, active ${status.leaseId}/${status.generation}).`,
         );
       }
-      return ownedLease;
+      return {
+        ...ownedLease,
+        ownerMode: status.ownerMode ?? ownedLease.ownerMode ?? null,
+        ownerGeneration: status.ownerGeneration ?? ownedLease.ownerGeneration ?? null,
+        chromePid: status.chromePid ?? ownedLease.chromePid ?? null,
+        allowedWindowIds: status.allowedWindowIds ?? ownedLease.allowedWindowIds ?? null,
+      };
     }
     if (!options.allowOnDemandStart) {
       throw new NonRetryableHostError("On-demand CUA runtime is currently idle; it will start on the first CUA tool action.");
@@ -727,7 +858,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
     const res = await deps.exec(endpoint.helperBin, ensureArgs, DAEMON_START_TIMEOUT_MS);
     if (res.code !== 0) {
       throw new NonRetryableHostError(
-        `On-demand CUA runtime helper failed: ${res.stderr.trim() || res.stdout.trim() || String(res.code)}`,
+        `CUA runtime helper failed: ${res.stderr.trim() || res.stdout.trim() || String(res.code)}`,
       );
     }
     let parsed: Record<string, unknown>;
@@ -738,21 +869,30 @@ export function createCuaHostEntry(deps: HostDependencies) {
       }
       parsed = raw as Record<string, unknown>;
     } catch {
-      throw new NonRetryableHostError("On-demand CUA runtime helper returned invalid JSON.");
+      throw new NonRetryableHostError("CUA runtime helper returned invalid JSON.");
     }
     const resolvedSock = typeof parsed.socketPath === "string" ? safeAbsoluteEndpointPath(parsed.socketPath, deps.platform) : null;
     const pid = typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
     const generation = typeof parsed.generation === "string" && parsed.generation.trim().length > 0 ? parsed.generation.trim() : null;
     const resolvedLeaseId = typeof parsed.leaseId === "string" && parsed.leaseId.trim().length > 0 ? parsed.leaseId.trim() : null;
     const resolvedOwnerId = typeof parsed.ownerId === "string" && parsed.ownerId.trim().length > 0 ? parsed.ownerId.trim() : null;
+    const anchor = parseOwnerAnchor(parsed);
     if (resolvedSock === null || pid === null || generation === null || resolvedLeaseId === null || resolvedOwnerId === null) {
       throw new NonRetryableHostError(
-        "On-demand CUA runtime helper ensure did not return mandatory ownerId, leaseId, socketPath, pid, and generation.",
+        "CUA runtime helper ensure did not return mandatory ownerId, leaseId, socketPath, pid, and generation.",
+      );
+    }
+    if (
+      endpoint.mode === "authorized-host" &&
+      (anchor.ownerGeneration === null || anchor.chromePid === null || anchor.allowedWindowIds === null || anchor.allowedWindowIds.length === 0)
+    ) {
+      throw new NonRetryableHostError(
+        "Authorized Chrome CUA helper ensure did not return mandatory ownerGeneration, chromePid, or allowedWindowIds.",
       );
     }
     if (resolvedOwnerId !== hostOwnerId || resolvedLeaseId !== candidateLeaseId) {
       throw new NonRetryableHostError(
-        `On-demand CUA runtime helper ensure mismatched requested lease (expected ${hostOwnerId}/${candidateLeaseId}, got ${resolvedOwnerId}/${resolvedLeaseId}).`,
+        `CUA runtime helper ensure mismatched requested lease (expected ${hostOwnerId}/${candidateLeaseId}, got ${resolvedOwnerId}/${resolvedLeaseId}).`,
       );
     }
     const minted: OwnedRuntimeLease = {
@@ -762,6 +902,10 @@ export function createCuaHostEntry(deps: HostDependencies) {
       pid,
       generation,
       startTimeTicks: null,
+      ownerMode: anchor.ownerMode,
+      ownerGeneration: anchor.ownerGeneration,
+      chromePid: anchor.chromePid,
+      allowedWindowIds: anchor.allowedWindowIds,
     };
     if (externalDisconnectEpoch !== options.entryExternalEpoch) {
       await releaseLeaseNow(endpoint.helperBin, minted);
@@ -821,6 +965,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
     connectedGeneration = null;
     connectedPid = null;
     connectedStartTimeTicks = null;
+    resetAuthorizedSessionState();
     if (active === null) return false;
     intentionallyClosing.add(active);
     active.close(reason);
@@ -959,6 +1104,9 @@ export function createCuaHostEntry(deps: HostDependencies) {
       if (!endpoint.supportsExistingProfileGrant && current.includes("existing-profile")) {
         throw new NonRetryableHostError(`Isolated Cua Driver endpoint ${targetSocket} unexpectedly carries the existing-profile grant.`);
       }
+      if (endpoint.mode === "authorized-host" && !current.includes("existing-profile")) {
+        throw new NonRetryableHostError(`Authorized Chrome Cua Driver endpoint ${targetSocket} is missing mandatory --grant existing-profile.`);
+      }
       if (!effectiveGrants.every((grant) => current.includes(grant))) {
         throw new NonRetryableHostError(`Configured Cua Driver endpoint ${targetSocket} does not carry the requested grants.`);
       }
@@ -1045,10 +1193,13 @@ export function createCuaHostEntry(deps: HostDependencies) {
         let targetSocket = endpoint.socketPath;
         let helperGeneration: string | null = null;
         let helperPid: number | null = null;
-        if (endpoint.mode === "on-demand") {
+        let helperOwnerGen: string | null = null;
+        let helperChromePid: number | null = null;
+        let helperAllowedWindows: readonly number[] | null = null;
+        if (isHelperEndpointMode(endpoint.mode)) {
           const prevLeaseId = prevOwnedLease?.leaseId ?? null;
           const ensured = await runSerializedRuntimeOp(() =>
-            ensureOnDemandLeaseLocked(endpoint, {
+            ensureHelperLeaseLocked(endpoint, {
               allowOnDemandStart: options.allowOnDemandStart,
               entryExternalEpoch,
             }),
@@ -1059,6 +1210,9 @@ export function createCuaHostEntry(deps: HostDependencies) {
           targetSocket = ensured.socketPath;
           helperGeneration = ensured.generation;
           helperPid = ensured.pid;
+          helperOwnerGen = ensured.ownerGeneration ?? null;
+          helperChromePid = ensured.chromePid ?? null;
+          helperAllowedWindows = ensured.allowedWindowIds ?? null;
         }
 
         let verified;
@@ -1092,9 +1246,14 @@ export function createCuaHostEntry(deps: HostDependencies) {
           connectedArgs === wanted &&
           connectedSocketPath === targetSocket &&
           connectedGeneration === targetGeneration &&
-          connectedPid === verified.pid
+          connectedPid === verified.pid &&
+          (endpoint.mode !== "authorized-host" || connectedChromeOwnerGen === helperOwnerGen)
         ) {
           if (verified.startTimeTicks !== null) connectedStartTimeTicks = verified.startTimeTicks;
+          if (endpoint.mode === "authorized-host") {
+            connectedChromePid = helperChromePid;
+            connectedAllowedWindowIds = helperAllowedWindows;
+          }
           if (activeCalls === 0) armIdleTimer();
           return client;
         }
@@ -1137,6 +1296,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
             connectedGeneration = null;
             connectedPid = null;
             connectedStartTimeTicks = null;
+            resetAuthorizedSessionState();
             void enqueueLeaseRelease(endpoint.helperBin, ownedLease).catch(() => undefined);
             emitConnection?.(false, reason);
           }
@@ -1166,6 +1326,9 @@ export function createCuaHostEntry(deps: HostDependencies) {
         connectedGeneration = targetGeneration;
         connectedPid = verified.pid;
         connectedStartTimeTicks = verified.startTimeTicks;
+        connectedChromeOwnerGen = helperOwnerGen;
+        connectedChromePid = helperChromePid;
+        connectedAllowedWindowIds = helperAllowedWindows;
         lease ??= context.experimental_retainWorker();
         if (activeCalls === 0) armIdleTimer();
         emitConnection?.(true, "connected");
@@ -1269,7 +1432,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
       let helperGen: string | null = null;
       let helperPid: number | null = null;
       let helperStatus: HelperStatusResult | null = null;
-      if (endpoint.mode === "on-demand") {
+      if (isHelperEndpointMode(endpoint.mode)) {
         helperStatus = await inspectHelperStatus(endpoint);
         if (helperStatus.status === "active") {
           targetSocket = helperStatus.socketPath;
@@ -1301,7 +1464,9 @@ export function createCuaHostEntry(deps: HostDependencies) {
             summary:
               helperStatus.status === "recoverable_orphan"
                 ? helperStatus.summary
-                : "On-demand CUA runtime is idle (starts on first CUA tool call).",
+                : endpoint.mode === "authorized-host"
+                  ? "Authorized Chrome (agent) CUA runtime is ready on demand (starts on first CUA tool call)."
+                  : "On-demand CUA runtime is idle (starts on first CUA tool call).",
           };
         }
       } else {
@@ -1560,16 +1725,65 @@ export function createCuaHostEntry(deps: HostDependencies) {
           }
         }
         if (input.name === "end_session" && (client === null || client.isClosed)) {
-          if (endpoint.mode === "on-demand") {
+          if (isHelperEndpointMode(endpoint.mode)) {
             const currentHelper = await inspectHelperStatus(endpoint);
             if (currentHelper.status === "idle" || currentHelper.status === "recoverable_orphan") {
-              return { content: [{ type: "text", text: "session already ended (on-demand runtime idle)" }], isError: false };
+              return { content: [{ type: "text", text: "session already ended (runtime idle)" }], isError: false };
             }
             if (currentHelper.status === "error" || currentHelper.status === "busy") {
               throw new NonRetryableHostError(currentHelper.summary);
             }
           }
         }
+        const sessionKey = input.session ?? "__default__";
+        if (endpoint.mode === "authorized-host") {
+          const restriction = checkAuthorizedHostToolRestriction(input.name, input.arguments);
+          if (restriction !== null) {
+            throw new NonRetryableHostError(restriction);
+          }
+          const reqTarget = typeof input.arguments.target_id === "string" ? input.arguments.target_id : null;
+          const reqPid = typeof input.arguments.pid === "number" ? input.arguments.pid : null;
+          if (!input.grants.includes("existing-profile")) {
+            if (
+              isExistingProfileAttach(input.name, input.arguments) ||
+              input.name === "page" ||
+              input.name === "get_browser_state" ||
+              TARGETED_BROWSER_TOOLS.has(input.name)
+            ) {
+              if (client !== null && !client.isClosed) {
+                await disconnectAsync("existing-profile permission disabled").catch(() => undefined);
+              }
+              throw new NonRetryableHostError(
+                "Signed-in browser profile permission is disabled; attach and existing-profile browser actions are blocked.",
+              );
+            }
+          }
+          if (input.name !== "end_session") {
+            const liveHelper = await runSerializedRuntimeOp(() => inspectHelperStatus(endpoint));
+            if (liveHelper.status === "error" || liveHelper.status === "busy") {
+              await disconnectAsync(liveHelper.summary).catch(() => undefined);
+              throw new NonRetryableHostError(liveHelper.summary);
+            }
+            const generationChanged =
+              connectedChromeOwnerGen !== null &&
+              (liveHelper.status === "idle" ||
+                liveHelper.status === "recoverable_orphan" ||
+                (liveHelper.status === "active" && liveHelper.ownerGeneration !== connectedChromeOwnerGen));
+            if (generationChanged) {
+              await disconnectAsync("Chrome (agent) ownership or generation changed").catch(() => undefined);
+              if (
+                TARGETED_BROWSER_TOOLS.has(input.name) ||
+                (input.name === "get_browser_state" && reqTarget !== null) ||
+                input.name === "page"
+              ) {
+                throw new NonRetryableHostError(
+                  "Chrome (agent) ownership or generation changed; stale browser targets invalidated. Re-run browser_prepare and get_browser_state (no automatic mutation replay).",
+                );
+              }
+            }
+          }
+        }
+
         const active = await connect(context, input.grants, { allowOnDemandStart: input.name !== "end_session" });
         if (policy.requiresScopedSession && !connectedAcceptsSession(input.name)) {
           throw new Error(`Connected daemon schema for ${input.name} omits required scoped session descriptor.`);
@@ -1579,6 +1793,81 @@ export function createCuaHostEntry(deps: HostDependencies) {
         if (input.session !== undefined && connectedAcceptsSession(input.name)) {
           args.session = input.session;
         }
+        if (endpoint.mode === "authorized-host") {
+          const argPid = typeof args.pid === "number" ? args.pid : null;
+          const argWindowId = typeof args.window_id === "number" ? args.window_id : null;
+          const argTargetId = typeof args.target_id === "string" ? args.target_id : null;
+          const argTabId = typeof args.tab_id === "string" ? args.tab_id : null;
+          if (input.name === "browser_prepare" && (argPid === null || argWindowId === null)) {
+            throw new NonRetryableHostError(
+              "browser_prepare on authorized-host requires the exact canonical Chrome (agent) pid and window_id.",
+            );
+          }
+          if (input.name === "get_browser_state" && argTargetId === null && (argPid === null || argWindowId === null)) {
+            throw new NonRetryableHostError(
+              "get_browser_state bind mode requires an exact pid and window_id from the canonical Chrome (agent) owner.",
+            );
+          }
+          if (argPid !== null) {
+            if (connectedChromePid === null || argPid !== connectedChromePid) {
+              throw new NonRetryableHostError(
+                `Requested pid ${String(argPid)} does not match verified canonical Chrome (agent) pid ${String(connectedChromePid)}.`,
+              );
+            }
+          }
+          if (argWindowId !== null) {
+            if (connectedAllowedWindowIds === null || !connectedAllowedWindowIds.includes(argWindowId)) {
+              throw new NonRetryableHostError(
+                `Requested window_id ${String(argWindowId)} is not a verified window of canonical Chrome (agent).`,
+              );
+            }
+          }
+          if (TARGETED_BROWSER_TOOLS.has(input.name) || (input.name === "get_browser_state" && argTargetId !== null)) {
+            if (argTargetId === null || argTargetId.trim().length === 0) {
+              throw new NonRetryableHostError(`Tool ${input.name} requires a non-empty session-bound target_id.`);
+            }
+            const binding = authorizedTargetBindings.get(authorizedTargetBindingKey(sessionKey, argTargetId));
+            const expectedGen = connectedChromeOwnerGen ?? "";
+            if (binding === undefined || binding.sessionKey !== sessionKey || binding.ownerGeneration !== expectedGen) {
+              throw new NonRetryableHostError(
+                `Target capability ${argTargetId} is missing, belongs to another session, or expired after Chrome (agent) handoff.`,
+              );
+            }
+            if (
+              connectedChromePid === null ||
+              binding.chromePid !== connectedChromePid ||
+              connectedAllowedWindowIds === null ||
+              !connectedAllowedWindowIds.includes(binding.windowId) ||
+              (argPid !== null && argPid !== binding.chromePid) ||
+              (argWindowId !== null && argWindowId !== binding.windowId)
+            ) {
+              throw new NonRetryableHostError(
+                `Target capability ${argTargetId} is not bound to the current canonical Chrome (agent) PID/window.`,
+              );
+            }
+            if (TARGETED_BROWSER_TOOLS.has(input.name)) {
+              if (argTabId === null || argTabId.trim().length === 0) {
+                throw new NonRetryableHostError(`Tool ${input.name} requires an explicit non-empty tab_id selection.`);
+              }
+              if (!binding.tabIds.has(argTabId)) {
+                throw new NonRetryableHostError(
+                  `Tab capability ${argTabId} has not been explicitly selected for session target ${argTargetId}.`,
+                );
+              }
+            } else if (input.name === "get_browser_state") {
+              if (argTabId === null || argTabId.trim().length === 0) {
+                throw new NonRetryableHostError("get_browser_state target mode requires an explicit non-empty tab_id selection.");
+              }
+              if (!binding.discoveredTabIds.has(argTabId)) {
+                throw new NonRetryableHostError(`Tab ${argTabId} was not discovered for session target ${argTargetId}.`);
+              }
+            }
+          } else if (input.name === "page") {
+            if (!input.grants.includes("existing-profile")) {
+              throw new NonRetryableHostError("Legacy page tool is blocked when signed-in browser profiles are disabled.");
+            }
+          }
+        }
         activeCalls += 1;
         clearIdleTimer();
         let result;
@@ -1587,6 +1876,64 @@ export function createCuaHostEntry(deps: HostDependencies) {
         } finally {
           activeCalls -= 1;
           if (activeCalls === 0 && client !== null && !client.isClosed) armIdleTimer();
+        }
+        if (endpoint.mode === "authorized-host" && !result.isError && result.structuredContent !== null && typeof result.structuredContent === "object") {
+          const structuredObj = result.structuredContent as Record<string, unknown>;
+          if (input.name === "browser_prepare" && isExistingProfileAttach(input.name, args)) {
+            authorizedSessionsUsedExistingProfile.add(sessionKey);
+          }
+          if (input.name === "get_browser_state" && typeof structuredObj.target_id === "string") {
+            const mintedTargetId = structuredObj.target_id;
+            const bindingKey = authorizedTargetBindingKey(sessionKey, mintedTargetId);
+            const requestedTargetId = typeof args.target_id === "string" ? args.target_id : null;
+            const requestedTabId = typeof args.tab_id === "string" && args.tab_id.trim().length > 0 ? args.tab_id : null;
+            const prevBinding = authorizedTargetBindings.get(bindingKey);
+            const discoveredTabIds = new Set<string>();
+            if (Array.isArray(structuredObj.tabs)) {
+              for (const tab of structuredObj.tabs) {
+                if (
+                  tab !== null &&
+                  typeof tab === "object" &&
+                  typeof (tab as { tab_id?: unknown }).tab_id === "string" &&
+                  (tab as { tab_id: string }).tab_id.trim().length > 0
+                ) {
+                  discoveredTabIds.add((tab as { tab_id: string }).tab_id);
+                }
+              }
+            }
+            if (requestedTargetId !== null && requestedTargetId !== mintedTargetId) {
+              throw new NonRetryableHostError("get_browser_state returned a different target_id than the explicitly selected target.");
+            }
+            if (requestedTabId !== null) {
+              if (structuredObj.tab_id !== requestedTabId) {
+                throw new NonRetryableHostError("get_browser_state did not confirm the explicitly selected tab_id.");
+              }
+              if (prevBinding === undefined || !prevBinding.discoveredTabIds.has(requestedTabId)) {
+                throw new NonRetryableHostError("get_browser_state selected a tab that was not discovered for this session target.");
+              }
+              const selectedTabIds = new Set(prevBinding.tabIds);
+              selectedTabIds.add(requestedTabId);
+              authorizedTargetBindings.set(bindingKey, {
+                ...prevBinding,
+                tabIds: selectedTabIds,
+              });
+            } else {
+              const bindPid = typeof args.pid === "number" ? args.pid : null;
+              const bindWindowId = typeof args.window_id === "number" ? args.window_id : null;
+              if (bindPid === null || bindWindowId === null) {
+                throw new NonRetryableHostError("get_browser_state bind mode did not retain the verified canonical pid/window.");
+              }
+              authorizedTargetBindings.set(bindingKey, {
+                sessionKey,
+                ownerGeneration: connectedChromeOwnerGen ?? "",
+                chromePid: bindPid,
+                windowId: bindWindowId,
+                targetId: mintedTargetId,
+                discoveredTabIds,
+                tabIds: new Set<string>(),
+              });
+            }
+          }
         }
         return {
           content: mapContent(result.content, result.structuredContent),

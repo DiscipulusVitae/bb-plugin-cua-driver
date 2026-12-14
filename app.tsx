@@ -457,7 +457,7 @@ function setupChecks(host: Host): SetupCheck[] {
   ];
   if (driver?.installed) {
     const isOnDemandStandby =
-      driver.endpoint?.mode === "on-demand" &&
+      (driver.endpoint?.mode === "on-demand" || driver.endpoint?.mode === "authorized-host") &&
       driver.daemonRunning === false &&
       driver.health?.overall === "standby";
     checks.push({
@@ -466,7 +466,9 @@ function setupChecks(host: Host): SetupCheck[] {
         driver.connected || driver.daemonRunning === true
           ? undefined
           : isOnDemandStandby
-            ? "On-demand CUA runtime starts automatically on the first tool call"
+            ? driver.endpoint?.mode === "authorized-host"
+              ? "Authorized Chrome (agent) CUA runtime starts automatically on the first tool call"
+              : "On-demand CUA runtime starts automatically on the first tool call"
             : driver.daemonRunning === false
               ? "Starts automatically on the first tool call"
               : "Checked automatically when a tool runs",
