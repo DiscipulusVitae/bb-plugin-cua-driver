@@ -20,7 +20,12 @@ postconditions.
 - **General GUI work:** BB `cua_*` bridge tools and native provider `mcp__cua_driver__*` are
   separate routes. Bind the exact authorized app/window target. Prefer background; foreground is
   allowed only when that route supports it and existing escalation rules and user authorization
-  permit it.
+  permit it. On the validated VPS Chrome (agent) `GUI_OPERATOR` route, if trusted background input
+  is refused before dispatch with `browser_input_trust_unavailable` because Chromium's standalone
+  window would need activation, treat it as no page input: event trust and focus/activation effects
+  were not observed. `dom_event` is synthetic and cannot prove trusted input; foreground visible
+  control is a separate authorization path. Stop on refusal; do not infer success or retry with
+  synthetic input.
 - **Validated VPS Chrome (agent) lane only:** use the authorized BB VPS host-terminal route for
   `agent-chrome-operator --status --json`; require exit 0 with `HEADLESS_SERVICE` or
   `GUI_OPERATOR`, then require a current `authorized-host` ready endpoint and exact target. Check
