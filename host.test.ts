@@ -1564,11 +1564,13 @@ describe("cua host entry", () => {
     let activeGen = "g1";
     let activeLeaseId = "bb-host-auth-L1";
     let activeOwnerGen = "own-headless-1";
+    let activeOwnerMode = "HEADLESS_SERVICE";
     let activeChromePid = 9001;
     let activeWinIds = [10, 11];
     let daemonGrants = "--grant existing-profile";
     let ownerUnavailable: string | null = null;
     const mcpDispatches: string[] = [];
+    const mcpArguments: Array<{ name: string; arguments: Record<string, unknown> }> = [];
 
     const authExec = async (cmd: string, args: readonly string[]): Promise<ExecResult> => {
       if (cmd === helperBin && args[0] === "status") {
@@ -1581,7 +1583,7 @@ describe("cua host entry", () => {
             stdout: JSON.stringify({
               active: false,
               state: "idle",
-              ownerMode: "HEADLESS_SERVICE",
+              ownerMode: activeOwnerMode,
               ownerGeneration: activeOwnerGen,
               chromePid: activeChromePid,
               allowedWindowIds: activeWinIds,
@@ -1599,7 +1601,7 @@ describe("cua host entry", () => {
             socketPath: activeSocket,
             pid: 333,
             generation: activeGen,
-            ownerMode: "HEADLESS_SERVICE",
+            ownerMode: activeOwnerMode,
             ownerGeneration: activeOwnerGen,
             chromePid: activeChromePid,
             allowedWindowIds: activeWinIds,
@@ -1619,7 +1621,7 @@ describe("cua host entry", () => {
             socketPath: activeSocket,
             pid: 333,
             generation: activeGen,
-            ownerMode: "HEADLESS_SERVICE",
+            ownerMode: activeOwnerMode,
             ownerGeneration: activeOwnerGen,
             chromePid: activeChromePid,
             allowedWindowIds: activeWinIds,
@@ -1644,6 +1646,8 @@ describe("cua host entry", () => {
     const mcpTools = [
       { name: "list_windows", description: "list", inputSchema: { type: "object", properties: {} } },
       { name: "click", description: "click", inputSchema: { type: "object", properties: { pid: { type: "integer" } } } },
+      { name: "browser_click", description: "browser click", inputSchema: { type: "object", properties: { target_id: { type: "string" }, tab_id: { type: "string" }, delivery_mode: { type: "string" }, input_route: { type: "string" } } } },
+      { name: "browser_pointer", description: "browser pointer", inputSchema: { type: "object", properties: { target_id: { type: "string" }, tab_id: { type: "string" }, action: { type: "string" }, delivery_mode: { type: "string" }, input_route: { type: "string" } } } },
       {
         name: "browser_prepare",
         description: "prep",
@@ -1704,6 +1708,7 @@ describe("cua host entry", () => {
           } else if (msg.method === "tools/call") {
             const p = msg.params as { name: string; arguments: Record<string, unknown> };
             mcpDispatches.push(p.name);
+            mcpArguments.push({ name: p.name, arguments: p.arguments });
             const result =
               p.name === "get_browser_state" &&
               (typeof p.arguments.pid === "number" || typeof p.arguments.target_id === "string")
@@ -1764,6 +1769,8 @@ describe("cua host entry", () => {
     const stStandby = await h.experimental_call("status", { probeDaemon: true });
     expect(stStandby.health?.overall).toBe("standby");
     expect(stStandby.endpoint?.supportsExistingProfileGrant).toBe(true);
+    expect(stStandby.endpoint?.ownerMode).toBe("HEADLESS_SERVICE");
+    expect(stStandby.endpoint?.allowedWindowIds).toEqual([10, 11]);
     expect(helperRunning).toBe(false);
 
     // HANDOFF_ACTIVE -> unavailable, fails closed without starting
@@ -1779,7 +1786,7 @@ describe("cua host entry", () => {
     await expect(h.experimental_call("callTool", { name: "list_windows", arguments: {}, grants: ["existing-profile"] })).rejects.toThrow(/missing mandatory --grant existing-profile/);
     daemonGrants = "--grant existing-profile";
 
-    // Blocks desktop input & foreground delivery_mode
+    // Blocks desktop input and foreground attach; foreground input still requires a selected exact tab.
     await expect(h.experimental_call("callTool", { name: "click", arguments: { pid: 9001 }, grants: ["existing-profile"] })).rejects.toThrow(/Desktop input/);
     await expect(
       h.experimental_call("callTool", {
@@ -1795,7 +1802,7 @@ describe("cua host entry", () => {
         session: "sess-1",
         grants: ["existing-profile"],
       }),
-    ).rejects.toThrow(/Delivery mode/);
+    ).rejects.toThrow(/Foreground browser input|Target capability|not been explicitly selected/);
     await expect(
       h.experimental_call("callTool", {
         name: "browser_prepare",
@@ -1892,6 +1899,35 @@ describe("cua host entry", () => {
       session: "sess-1",
       grants: ["existing-profile"],
     });
+    await h.experimental_call("callTool", {
+      name: "browser_click",
+      arguments: {
+        target_id: "bt-g1",
+        tab_id: "tab-safe-g1",
+        delivery_mode: "foreground",
+        input_route: "trusted",
+        ref: "p1:0",
+      },
+      session: "sess-1",
+      grants: ["existing-profile"],
+    });
+    expect(mcpArguments.at(-1)).toMatchObject({ name: "browser_click", arguments: { delivery_mode: "foreground" } });
+    const beforeSyntheticInput = mcpDispatches.length;
+    await expect(
+      h.experimental_call("callTool", {
+        name: "browser_pointer",
+        arguments: {
+          target_id: "bt-g1",
+          tab_id: "tab-safe-g1",
+          action: "hover",
+          delivery_mode: "foreground",
+          input_route: "dom_event",
+        },
+        session: "sess-1",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/synthetic/);
+    expect(mcpDispatches.length).toBe(beforeSyntheticInput);
     await expect(
       h.experimental_call("callTool", {
         name: "browser_motion_policy",

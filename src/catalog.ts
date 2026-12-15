@@ -135,11 +135,63 @@ export const TARGETED_BROWSER_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Enforces P0 shared-profile discipline on `authorized-host` endpoints across typed tools, `cua_call`, and CLI:
- * allows typed background browser_* tools and read-only desktop discovery; rejects desktop input/capture,
- * foreground overrides, unbound legacy `page`, and isolated launches on the shared Chrome (agent) endpoint.
+ * Browser-page input tools that may use explicit foreground delivery on the
+ * authorized shared Chrome endpoint. Desktop input/capture, browser attach,
+ * and native page dialogs remain outside this capability.
  */
-export function checkAuthorizedHostToolRestriction(upstream: string, args: Record<string, unknown>): string | null {
+export const AUTHORIZED_HOST_FOREGROUND_BROWSER_TOOLS: ReadonlySet<string> = new Set([
+  "browser_click",
+  "browser_pointer",
+]);
+
+export type AuthorizedChromeOwnerMode = "GUI_OPERATOR" | "HEADLESS_SERVICE";
+
+export function isAuthorizedChromeOwnerMode(value: string | null | undefined): value is AuthorizedChromeOwnerMode {
+  return value === "GUI_OPERATOR" || value === "HEADLESS_SERVICE";
+}
+
+/** The profile permission remains the durable, revocable operator grant. */
+export function preferredAuthorizedHostDeliveryMode(
+  upstream: string,
+  ownerMode: string | null | undefined,
+  signedInBrowserProfiles: boolean,
+  hasVerifiedWindowGeometry = false,
+): "foreground" | null {
+  return signedInBrowserProfiles &&
+    hasVerifiedWindowGeometry &&
+    ownerMode === "GUI_OPERATOR" &&
+    AUTHORIZED_HOST_FOREGROUND_BROWSER_TOOLS.has(upstream)
+    ? "foreground"
+    : null;
+}
+
+export function withDeliveryModeDefault(
+  schema: Record<string, unknown>,
+  mode: "background" | "foreground",
+): Record<string, unknown> {
+  const properties = schema.properties;
+  if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return schema;
+  const deliveryMode = (properties as Record<string, unknown>).delivery_mode;
+  if (typeof deliveryMode !== "object" || deliveryMode === null || Array.isArray(deliveryMode)) return schema;
+  return {
+    ...schema,
+    properties: {
+      ...(properties as Record<string, unknown>),
+      delivery_mode: { ...(deliveryMode as Record<string, unknown>), default: mode },
+    },
+  };
+}
+
+/**
+ * Enforces P0 shared-profile discipline on `authorized-host` endpoints across typed tools, `cua_call`, and CLI:
+ * allows typed browser tools and read-only desktop discovery; foreground is restricted to exact-tab browser input
+ * when its durable profile grant is enabled; rejects desktop input/capture, unbound legacy `page`, and isolated launches.
+ */
+export function checkAuthorizedHostToolRestriction(
+  upstream: string,
+  args: Record<string, unknown>,
+  options: { allowForegroundBrowserInput?: boolean } = {},
+): string | null {
   const policy = classifyUpstreamTool(upstream);
   if (policy === null || policy.group === "denied") {
     return `Tool ${upstream} is blocked by Computer Use security policy.`;
@@ -151,7 +203,16 @@ export function checkAuthorizedHostToolRestriction(upstream: string, args: Recor
     return 'Legacy "page" tool is blocked on authorized shared Chrome endpoints because it cannot enforce exact tab provenance; use get_browser_state and typed background browser tools instead.';
   }
   if (args.delivery_mode !== undefined && args.delivery_mode !== "background") {
-    return `Delivery mode "${String(args.delivery_mode)}" is blocked on authorized shared Chrome endpoints; only background delivery is allowed.`;
+    const foregroundBrowserInput =
+      args.delivery_mode === "foreground" &&
+      options.allowForegroundBrowserInput === true &&
+      AUTHORIZED_HOST_FOREGROUND_BROWSER_TOOLS.has(upstream);
+    if (!foregroundBrowserInput) {
+      return `Delivery mode "${String(args.delivery_mode)}" is blocked on authorized shared Chrome endpoints for tool "${upstream}".`;
+    }
+    if (args.input_route === "dom_event") {
+      return `Foreground ${upstream} requires the trusted route; dom_event is synthetic and cannot substitute for trusted input.`;
+    }
   }
   if (args.foreground_fallback === true) {
     return "foreground_fallback is blocked on authorized shared Chrome endpoints.";
