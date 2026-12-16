@@ -179,12 +179,16 @@ function readinessLine(status: DriverStatus | null): string {
         ? "Authorized Chrome (agent) CUA runtime is idle (starts automatically on the first CUA tool call)."
         : "On-demand CUA runtime is idle (starts automatically on the first CUA tool call).",
     );
-  } else if (status.health?.overall === "unavailable" || status.health?.overall === "degraded" || status.ready === false) {
+  } else if (status.health?.overall === "unavailable" || status.health?.overall === "degraded") {
     parts.push(
       `Computer Use is NOT ready (${status.health?.summary ?? "runtime health degraded"}). Run \`bb cua status\` or open ${SETTINGS_PATH}.`,
     );
   } else if (status.daemonRunning === false) {
     parts.push("The driver service was not running at last check; the first call starts it on demand.");
+  } else if (status.ready === false) {
+    parts.push(
+      `Computer Use is NOT ready (${status.health?.summary ?? "runtime health degraded"}). Run \`bb cua status\` or open ${SETTINGS_PATH}.`,
+    );
   }
   if (status.updateAvailable === true && status.latestVersion !== null) {
     parts.push(`Cua Driver ${status.latestVersion} is available; tell the user they can update from ${SETTINGS_PATH} or with \`bb cua update --yes\`.`);
