@@ -15,25 +15,37 @@ Inc.); tool names here carry the `cua_` prefix.
 Choose by the actual execution host and registered route, never permission mode. A sandbox-local
 shell, missing local CDP, or `UNAVAILABLE` describes only that executor namespace; it is not VPS
 outage evidence. Honor approval gates, do not change permissions to open a route, and verify action
-postconditions.
+postconditions. Existing standing authorization still lets an agent select a supported route and
+delivery mode without extra approval ceremony.
 
 - **General GUI work:** BB `cua_*` bridge tools and native provider `mcp__cua_driver__*` are
   separate routes. Bind the exact authorized app/window target. Prefer background; foreground is
   allowed only when that route supports it and existing escalation rules and user authorization
-  permit it. On the validated VPS Chrome (agent) `GUI_OPERATOR` route, if trusted background input
-  is refused before dispatch with `browser_input_trust_unavailable` because Chromium's standalone
-  window would need activation, treat it as no page input: event trust and focus/activation effects
-  were not observed. `dom_event` is synthetic and cannot prove trusted input; foreground visible
-  control is a separate authorization path. Stop on refusal; do not infer success or retry with
-  synthetic input.
-- **Validated VPS Chrome (agent) lane only:** use the authorized BB VPS host-terminal route for
-  `agent-chrome-operator --status --json`; require exit 0 with `HEADLESS_SERVICE` or
-  `GUI_OPERATOR`, then require a current `authorized-host` ready endpoint and exact target. Check
-  `cua_status` and `cua_list_windows`; re-attest owner PID, exact window ID, and generation, and
-  stop on missing/ambiguous identity or refusal. For existing-profile attachment use
+  permit it. `dom_event` is synthetic and cannot prove trusted input. A refusal is an ordinary
+  result, not success; report the actual refusal and practical supported alternatives without
+  bypassing gates.
+- **Validated VPS Chrome (agent) existing-profile lane only:** use the authorized BB VPS
+  host-terminal route for `agent-chrome-operator --status --json`; require exit 0 with
+  `HEADLESS_SERVICE` or `GUI_OPERATOR`, then require a current `authorized-host` ready endpoint
+  and exact target. Check `cua_status` and `cua_list_windows`; re-attest owner PID, exact window ID,
+  generation, and fresh WinRects geometry, and stop on missing/ambiguous identity or refusal.
+  Attach an existing profile in the background (no launch) with
   `cua_browser_prepare({pid,window_id,strategy:{kind:'existing_profile'},delivery_mode:'background',allow_launch:false})`
-  and bind the exact authorized tab from that selected window. This VPS lane stays background-only.
-  After owner handoff or session expiry, attach/bind again with fresh state.
+  and bind the exact authorized tab from that selected window. After owner handoff or session
+  expiry, attach/bind again with fresh state.
+- **Delivery mode for supported browser input:** mode selection applies only to `browser_click`
+  and `browser_pointer` on that existing-profile `authorized-host` lane with the exact selected
+  tab and fresh owner/WinRects gates. With Signed-in browser profiles enabled, `GUI_OPERATOR`
+  prefers `delivery_mode: "foreground"` (trusted input) under standing authorization;
+  `HEADLESS_SERVICE` keeps `background` as the default and supports explicit `foreground` when
+  the target is verified (code/unit coverage; not live-confirmed on VPS). Other actions, modes,
+  and hosts keep their existing supported behavior; foreground is not implied everywhere, and no
+  blanket ban is added.
+- **Refusals and replay:** a structured pre-dispatch refusal such as
+  `browser_input_trust_unavailable` proves no input was dispatched. Choosing explicit `foreground`
+  after such a refusal is a deliberate supported selection, not automatic fallback or replay;
+  `dom_event` remains synthetic and is not a trusted-input substitute. An ambiguous or unknown
+  outcome is never replayed; stop and report the actual state.
 - `chrome_devtools` is persistent Chrome tab transport, not native CUA. Use exact authorized
   targets. For smoke tests, use the existing `new_page` / `close_page` tools and create or close
   only owned fixtures; ordinary browser tasks follow the `agent-browser` skill. Normal whole-window X
