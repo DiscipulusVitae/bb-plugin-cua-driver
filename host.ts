@@ -407,10 +407,15 @@ export function parseDaemonStatusMetadata(stdout: string): { pid: number | null;
 }
 
 function checkStatusToBool(checks: ReadonlyArray<{ name: string; status: string }>, names: readonly string[]): boolean | null {
-  const found = checks.find((c) => names.includes(c.name));
-  if (found === undefined || found.status === "skip") return null;
-  if (found.status === "pass") return true;
-  if (found.status === "fail") return false;
+  // Prefer a decisive check over an inapplicable ("skip") alias, regardless of
+  // the order the driver reports them in (Windows lists skipped TCC checks
+  // before the active ax_capability/screen_capture_capability checks).
+  for (const name of names) {
+    const found = checks.find((c) => c.name === name);
+    if (found === undefined || found.status === "skip") continue;
+    if (found.status === "pass") return true;
+    if (found.status === "fail") return false;
+  }
   return null;
 }
 
@@ -1524,7 +1529,7 @@ export function createCuaHostEntry(deps: HostDependencies) {
           };
         }
 
-        if (platform === "linux") {
+        if (platform === "linux" || platform === "win32") {
           if (base.daemonRunning) {
             const hr = await deps.exec(binary, [...socketArgs, "call", "health_report"], PROBE_TIMEOUT_MS).catch(
               (): ExecResult => ({ code: null, stdout: "", stderr: "" }),
@@ -1567,8 +1572,6 @@ export function createCuaHostEntry(deps: HostDependencies) {
           base.permissions?.accessibility === true &&
           base.permissions?.screenRecording === true;
       }
-    } else if (platform === "win32" && probeDaemon) {
-      base.ready = base.daemonRunning;
     }
     if (lastReleaseError !== null) {
       if (!errors.includes(lastReleaseError)) errors.push(lastReleaseError);
