@@ -46,6 +46,15 @@ delivery mode without extra approval ceremony.
   click and pointer hover produced trusted readbacks with zero unintended clicks). Other actions, modes,
   and hosts keep their existing supported behavior; foreground is not implied everywhere, and no
   blanket ban is added.
+- **Verified GNOME 50 native Wayland limit:** live-confirmed on GNOME Shell 50.1, cua-driver
+  0.73.7 reports the Wayland backend skipped and rootless Xwayland exposes no native Wayland windows
+  to `cua_list_windows`. The bundled WinRects helper (`winrects@cua`) supports GNOME Shell 45–49
+  and explicitly refuses to load on 50+ for session safety (also true in upstream 0.76.3; upstream
+  issue trycua/cua#3985), so keep it disabled and do not expect a logout/relogin to enable it.
+  Native Wayland capture/foreground input and driver-launched isolated browser binding stay
+  unavailable on such hosts. An app explicitly forced to XWayland (`GDK_BACKEND=x11` or
+  `--ozone-platform=x11`) can still be enumerated and driven through X11/AT-SPI, with the same
+  background pointer limits and foreground verification rules as other hosts.
 - **Refusals and replay:** a structured pre-dispatch refusal such as
   `browser_input_trust_unavailable` proves no input was dispatched. Choosing explicit `foreground`
   after such a refusal is a deliberate supported selection, not automatic fallback or replay;
