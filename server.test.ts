@@ -279,15 +279,25 @@ describe("cua-driver server", () => {
     expect(sessions[1]).not.toBe(sessions[0]);
   });
 
-  it("asks Cua Driver for signed-in browser profiles only when the setting is on", async () => {
-    const { harness, hostCalls } = await load();
-    await harness.behavior.callAgentTool("cua_get_browser_state", {});
+  it("requests the existing-profile grant only for actual attaches on ordinary endpoints", async () => {
+    const { harness, hostCalls } = await load({
+      status: readyStatus({ platform: "linux", version: "0.73.7", permissions: null }),
+    });
+    await harness.behavior.callAgentTool("cua_click", { pid: 4 });
     await harness.behavior.setSettings({ signedInBrowserProfiles: true });
     await harness.behavior.callAgentTool("cua_get_browser_state", {});
+    await harness.behavior.callAgentTool(
+      "cua_browser_prepare",
+      { pid: 7, window_id: 3, strategy: { kind: "isolated_new" }, allow_launch: true },
+    );
+    await harness.behavior.callAgentTool(
+      "cua_browser_prepare",
+      { pid: 7, window_id: 3, strategy: { kind: "existing_profile" } },
+    );
     const grants = hostCalls
       .filter((entry) => entry.method === "callTool")
       .map((entry) => (entry.input as { grants: string[] }).grants);
-    expect(grants).toEqual([[], ["existing-profile"]]);
+    expect(grants).toEqual([[], [], [], ["existing-profile"]]);
   });
 
   it("refuses to attach to a signed-in browser profile while the setting is off", async () => {
@@ -836,6 +846,234 @@ describe("cua-driver server", () => {
     );
     expect(guiRes.isError).toBe(false);
     expect(dispatched.at(-1)).toMatchObject({ hostId: "host_gui", input: { grants: ["existing-profile"] } });
+
+    // A verified attach keeps the grant sticky on that host so the MCP proxy
+    // connection is not rotated between browser_prepare and the next action.
+    const guiRead = structured(
+      await harness.behavior.callAgentTool("cua_get_browser_state", {}, { threadId: "thr_gui" }),
+    );
+    expect(guiRead.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ hostId: "host_gui", input: { grants: ["existing-profile"] } });
+  });
+
+  it("fails a grantless attach closed without poisoning later ordinary calls, and clears a stale sticky grant", async () => {
+    const calls: Array<{ name: string; grants: string[] }> = [];
+    let daemonHasGrant = false;
+    let allowAttach = false;
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { signedInBrowserProfiles: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1", providerId: "claude-code" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "dhost", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") {
+          return readyStatus({ platform: "linux", version: "0.73.7", permissions: null });
+        }
+        if (method === "callTool") {
+          const call = input as { name: string; grants: string[] };
+          calls.push({ name: call.name, grants: call.grants });
+          if (call.grants.includes("existing-profile") && !daemonHasGrant) {
+            throw new Error(
+              "Signed-in browser profiles need the verified user-owned Cua Driver service started with --grant existing-profile.",
+            );
+          }
+          if (call.name === "browser_prepare" && !allowAttach) {
+            return { content: [{ type: "text", text: "refused: browser_consent_required" }], isError: true };
+          }
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    // A failed attach against a grantless daemon does not make the grant sticky.
+    const attach = structured(
+      await harness.behavior.callAgentTool("cua_browser_prepare", {
+        pid: 7,
+        window_id: 3,
+        strategy: { kind: "existing_profile" },
+      }),
+    );
+    expect(attach.isError).toBe(true);
+    expect(calls.at(-1)?.grants).toEqual(["existing-profile"]);
+    const ordinary = structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 }));
+    expect(ordinary.isError).toBe(false);
+    expect(calls.at(-1)?.grants).toEqual([]);
+
+    // A refused attach (isError result) on a granted daemon is not a verified
+    // attach and must not make the sticky grant poison later ordinary calls.
+    daemonHasGrant = true;
+    allowAttach = false;
+    const refusedAttach = structured(
+      await harness.behavior.callAgentTool("cua_browser_prepare", {
+        pid: 7,
+        window_id: 3,
+        strategy: { kind: "existing_profile" },
+      }),
+    );
+    expect(refusedAttach.isError).toBe(true);
+    expect(calls.at(-1)?.grants).toEqual(["existing-profile"]);
+    const afterRefused = structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 }));
+    expect(afterRefused.isError).toBe(false);
+    expect(calls.at(-1)?.grants).toEqual([]);
+
+    // A verified attach makes the host connection grant-stable.
+    allowAttach = true;
+    const verifiedAttach = structured(
+      await harness.behavior.callAgentTool("cua_browser_prepare", {
+        pid: 7,
+        window_id: 3,
+        strategy: { kind: "existing_profile" },
+      }),
+    );
+    expect(verifiedAttach.isError).toBe(false);
+    expect(calls.at(-1)?.grants).toEqual(["existing-profile"]);
+
+    // If the daemon restarts without the grant, a non-attach call retries once
+    // without the stale sticky grant instead of failing every later call.
+    daemonHasGrant = false;
+    const recovered = structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 }));
+    expect(recovered.isError).toBe(false);
+    expect(calls.slice(-2).map((c) => c.grants)).toEqual([["existing-profile"], []]);
+  });
+
+  it("clears a stale sticky grant when the daemon stops and recovers listTools once without it", async () => {
+    const callCalls: Array<{ name: string; grants: string[] }> = [];
+    const listCalls: Array<{ grants: string[] }> = [];
+    let daemonHasGrant = false;
+    let running = true;
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { signedInBrowserProfiles: true, passthroughTools: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1", providerId: "claude-code" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "dhost", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        const missingGrant = new Error(
+          "Signed-in browser profiles need the verified user-owned Cua Driver service started with --grant existing-profile.",
+        );
+        if (method === "status") {
+          return readyStatus({
+            platform: "linux",
+            version: "0.73.7",
+            daemonRunning: running,
+            ready: running,
+            health: running
+              ? { overall: "ok", summary: "ok" }
+              : { overall: "stopped", summary: "Cua Driver daemon is not running." },
+            permissions: null,
+          });
+        }
+        if (method === "listTools") {
+          const grants = (input as { grants: string[] }).grants;
+          listCalls.push({ grants });
+          if (grants.includes("existing-profile") && !daemonHasGrant) throw missingGrant;
+          return { tools: [{ name: "click", description: "Click", inputSchema: { type: "object", properties: {} } }] };
+        }
+        if (method === "callTool") {
+          const call = input as { name: string; grants: string[] };
+          callCalls.push({ name: call.name, grants: call.grants });
+          if (call.grants.includes("existing-profile") && !daemonHasGrant) throw missingGrant;
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    const attach = () =>
+      harness.behavior.callAgentTool("cua_browser_prepare", {
+        pid: 7,
+        window_id: 3,
+        strategy: { kind: "existing_profile" },
+      });
+
+    daemonHasGrant = true;
+    expect(structured(await attach()).isError).toBe(false);
+    expect(structured(await harness.behavior.callAgentTool("cua_describe", { tool: "click" })).isError).toBe(false);
+    expect(listCalls.at(-1)?.grants).toEqual(["existing-profile"]);
+
+    // The daemon restarted without the grant, while cached status still says
+    // running: listTools drops the stale sticky grant and retries exactly once.
+    daemonHasGrant = false;
+    expect(structured(await harness.behavior.callAgentTool("cua_describe", { tool: "click" })).isError).toBe(false);
+    expect(listCalls.slice(-2).map((entry) => entry.grants)).toEqual([["existing-profile"], []]);
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(false);
+    expect(callCalls.at(-1)?.grants).toEqual([]);
+
+    // A later verified attach is cleared as soon as a status probe observes the
+    // daemon stopped, even before any missing-grant call is attempted.
+    daemonHasGrant = true;
+    expect(structured(await attach()).isError).toBe(false);
+    running = false;
+    await harness.behavior.callRpc("refreshStatus", { hostId: "host_9" });
+    running = true;
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(false);
+    expect(callCalls.at(-1)?.grants).toEqual([]);
+  });
+
+  it("does not re-arm sticky grant when signedInBrowserProfiles is disabled during an in-flight attach", async () => {
+    let release!: (result: ToolCallResult) => void;
+    const pending = new Promise<ToolCallResult>((resolve) => {
+      release = resolve;
+    });
+    let markDispatched!: () => void;
+    const dispatched = new Promise<void>((resolve) => {
+      markDispatched = resolve;
+    });
+    const calls: Array<{ name: string; grants: string[] }> = [];
+    const { bb, harness } = await createFakePluginHost({
+      pluginId: "cua-driver",
+      settings: { signedInBrowserProfiles: true },
+      agentSkillIds: ["cua-computer-use"],
+      sdk: {
+        threads: { get: async () => ({ ...makeThreadResponse({ id: "thr_1", providerId: "claude-code" }), environmentId: "env_1" }) },
+        environments: { get: async () => ({ id: "env_1", hostId: "host_9" }) },
+        hosts: { list: async () => [{ id: "host_9", name: "dhost", status: "connected" }] },
+        providers: { list: async () => [] },
+        plugins: { updateSettings: async () => ({}) },
+      },
+      experimental_callHostRpc: async ({ method, input }) => {
+        if (method === "status") return readyStatus();
+        if (method === "callTool") {
+          const call = input as { name: string; grants: string[] };
+          calls.push({ name: call.name, grants: call.grants });
+          if (call.name === "browser_prepare") {
+            markDispatched();
+            return pending;
+          }
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        }
+        return {};
+      },
+    });
+    await plugin(bb);
+
+    const call = harness.behavior.callAgentTool("cua_browser_prepare", {
+      pid: 7,
+      window_id: 3,
+      strategy: { kind: "existing_profile" },
+    });
+    await dispatched;
+    await harness.behavior.setSettings({ signedInBrowserProfiles: false });
+    release({ content: [{ type: "text", text: "ok" }], isError: false });
+    expect(structured(await call).isError).toBe(false);
+
+    await harness.behavior.setSettings({ signedInBrowserProfiles: true });
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(false);
+    expect(calls.at(-1)?.grants).toEqual([]);
   });
 
   it("blocks cross-host --host overrides from threads, denies global/unscoped lifecycle tools, and preserves operator CLI", async () => {

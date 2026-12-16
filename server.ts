@@ -370,6 +370,11 @@ export default async function plugin(bb: BbPluginApi) {
   const hostByThread = new Map<string, string>();
   const providerByThread = new Map<string, string>();
   const activeSessions = new Map<string, { hostId: string; label: string; usedExistingProfile: boolean }>();
+  /** Hosts whose driver verified and served an existing-profile attach; keep the connection grant-stable. */
+  const profileGrantHosts = new Set<string>();
+  /** Bumped whenever sticky grants are invalidated so in-flight attaches cannot re-arm them. */
+  const profileGrantHostEpochs = new Map<string, number>();
+  let profileGrantSettingsEpoch = 0;
   const sessionEpoch = Date.now().toString(36);
   let sessionCounter = 0;
   /** tools/list as each machine reported it, keyed by host, for per-session schemas. */
@@ -385,9 +390,25 @@ export default async function plugin(bb: BbPluginApi) {
     return endpoint.mode === "default";
   }
 
-  function grantsForHost(hostId: string): DriverGrant[] {
+  function grantsForHost(hostId: string, toolName?: string, args: Record<string, unknown> = {}): DriverGrant[] {
     if (!snapshot.signedInBrowserProfiles) return [];
-    return endpointSupportsExistingProfileGrant(statusCache.get(hostId)) ? ["existing-profile"] : [];
+    const status = statusCache.get(hostId);
+    if (!endpointSupportsExistingProfileGrant(status)) return [];
+    // Authorized Chrome endpoints are provisioned with the mandatory launch grant
+    // and verify it on every call, including targeted and foreground browser input.
+    if (status?.endpoint?.mode === "authorized-host") return ["existing-profile"];
+    // On ordinary desktop endpoints, request the driver launch grant only for an
+    // actual existing-profile attach, or while an attached host connection is live
+    // (changing grants mid-connection would rotate the proxy and end its sessions).
+    // Native and isolated browser calls must keep working when the operator has
+    // not started the daemon with the grant.
+    if (toolName !== undefined && requestsExistingProfile(toolName, args)) return ["existing-profile"];
+    return profileGrantHosts.has(hostId) ? ["existing-profile"] : [];
+  }
+
+  function clearHostProfileGrant(hostId: string): void {
+    profileGrantHosts.delete(hostId);
+    profileGrantHostEpochs.set(hostId, (profileGrantHostEpochs.get(hostId) ?? 0) + 1);
   }
 
   /** A dropped connection ended every session it carried; mint new labels next time. */
@@ -395,6 +416,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const [threadId, session] of activeSessions) {
       if (session.hostId === hostId) activeSessions.delete(threadId);
     }
+    clearHostProfileGrant(hostId);
   }
 
   function rememberSchemas(hostId: string, tools: ReadonlyArray<{ name: string; inputSchema: Record<string, unknown> }>): void {
@@ -415,9 +437,29 @@ export default async function plugin(bb: BbPluginApi) {
     if (!statusCache.has(hostId)) {
       await refreshStatus(hostId, true, signal).catch(() => null);
     }
-    const result = await host.call("listTools", { grants: grantsForHost(hostId) }, { hostId, ...(signal ? { signal } : {}) });
-    rememberSchemas(hostId, result.tools);
-    return result;
+    const callList = (grants: DriverGrant[]) =>
+      host.call("listTools", { grants }, { hostId, ...(signal ? { signal } : {}) });
+    const grants = grantsForHost(hostId);
+    try {
+      const result = await callList(grants);
+      rememberSchemas(hostId, result.tools);
+      return result;
+    } catch (error) {
+      if (
+        isMissingExistingProfileGrantError(error) &&
+        statusCache.get(hostId)?.endpoint?.mode !== "authorized-host" &&
+        grants.length > 0
+      ) {
+        clearHostProfileGrant(hostId);
+        const retryGrants = grantsForHost(hostId);
+        if (retryGrants.length !== grants.length) {
+          const result = await callList(retryGrants);
+          rememberSchemas(hostId, result.tools);
+          return result;
+        }
+      }
+      throw error;
+    }
   }
 
   function endSessionsMatching(predicate: (threadId: string, session: { hostId: string; label: string; usedExistingProfile: boolean }) => boolean, disconnectHost = false): void {
@@ -436,6 +478,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   function applySettingsTransition(prev: SettingsSnapshot, next: SettingsSnapshot): void {
     if (prev.signedInBrowserProfiles && !next.signedInBrowserProfiles) {
+      profileGrantSettingsEpoch += 1;
+      profileGrantHosts.clear();
       endSessionsMatching((_tid, s) => s.usedExistingProfile, true);
       for (const [hostId, cached] of statusCache) {
         if (cached.endpoint?.mode === "authorized-host") {
@@ -532,6 +576,7 @@ export default async function plugin(bb: BbPluginApi) {
       liveSchemas.delete(hostId);
       forgetHostSessions(hostId);
     }
+    if (status.daemonRunning === false) clearHostProfileGrant(hostId);
     statusCache.set(hostId, status);
     statusRefreshedAt.set(hostId, Date.now());
     await bb.storage.kv.set(`${STATUS_KEY_PREFIX}${hostId}`, status);
@@ -668,6 +713,11 @@ export default async function plugin(bb: BbPluginApi) {
     return null;
   }
 
+  function isMissingExistingProfileGrantError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    return /--grant existing-profile|does not carry the requested grants/i.test(message);
+  }
+
   async function callDriver(
     hostId: string,
     name: string,
@@ -675,24 +725,62 @@ export default async function plugin(bb: BbPluginApi) {
     options: { threadId?: string; signal?: AbortSignal; viaPassthrough?: boolean },
   ): Promise<ToolCallResult> {
     const cleanArgs = stripManagedArguments(args);
-    const sendAuthorized = (label: string | undefined): Promise<ToolCallResult> => {
+    const sendAuthorized = async (label: string | undefined): Promise<ToolCallResult> => {
       // Re-verify authorization immediately prior to host dispatch so concurrent
       // settings/policy revocations during async status probes cannot race past.
       const revoked = checkUpstreamAuthorization(name, cleanArgs, { ...options, hostId });
-      if (revoked !== null) return Promise.resolve(failure(revoked));
-      const activeGrants = grantsForHost(hostId);
-      if (requestsExistingProfile(name, cleanArgs) && !activeGrants.includes("existing-profile")) {
-        return Promise.resolve(
-          failure(
-            `Attaching to a signed-in browser profile is turned off or disallowed on this endpoint. Work in a separate browser (isolated_new), or check [Computer Use settings](${SETTINGS_PATH}).`,
-          ),
+      if (revoked !== null) return failure(revoked);
+      const needsGrant = requestsExistingProfile(name, cleanArgs);
+      const activeGrants = grantsForHost(hostId, name, cleanArgs);
+      if (needsGrant && !activeGrants.includes("existing-profile")) {
+        return failure(
+          `Attaching to a signed-in browser profile is turned off or disallowed on this endpoint. Work in a separate browser (isolated_new), or check [Computer Use settings](${SETTINGS_PATH}).`,
         );
       }
-      return host.call(
-        "callTool",
-        { name, arguments: cleanArgs, grants: activeGrants, ...(label === undefined ? {} : { session: label }) },
-        { hostId, ...(options.signal ? { signal: options.signal } : {}) },
-      );
+      const settingsGrantEpoch = profileGrantSettingsEpoch;
+      const hostGrantEpoch = profileGrantHostEpochs.get(hostId) ?? 0;
+      const payload = { name, arguments: cleanArgs, grants: activeGrants, ...(label === undefined ? {} : { session: label }) };
+      let result: ToolCallResult;
+      try {
+        result = await host.call(
+          "callTool",
+          payload,
+          { hostId, ...(options.signal ? { signal: options.signal } : {}) },
+        );
+      } catch (error) {
+        // A desktop daemon may have restarted without the launch grant while a
+        // previously granted connection was open. Drop the stale sticky grant and
+        // retry a non-attach call once without it; attaches keep failing closed.
+        if (
+          isMissingExistingProfileGrantError(error) &&
+          statusCache.get(hostId)?.endpoint?.mode !== "authorized-host"
+        ) {
+          clearHostProfileGrant(hostId);
+          if (!needsGrant) {
+            const retryRevoked = checkUpstreamAuthorization(name, cleanArgs, { ...options, hostId });
+            if (retryRevoked !== null) return failure(retryRevoked);
+            const retryGrants = grantsForHost(hostId, name, cleanArgs);
+            if (retryGrants.length !== activeGrants.length) {
+              return host.call(
+                "callTool",
+                { ...payload, grants: retryGrants },
+                { hostId, ...(options.signal ? { signal: options.signal } : {}) },
+              );
+            }
+          }
+        }
+        throw error;
+      }
+      if (
+        needsGrant &&
+        !result.isError &&
+        snapshot.signedInBrowserProfiles &&
+        profileGrantSettingsEpoch === settingsGrantEpoch &&
+        (profileGrantHostEpochs.get(hostId) ?? 0) === hostGrantEpoch
+      ) {
+        profileGrantHosts.add(hostId);
+      }
+      return result;
     };
     if (options.threadId === undefined) return sendAuthorized(undefined);
     const currentSession = sessionFor(options.threadId, hostId);
@@ -1265,7 +1353,7 @@ export default async function plugin(bb: BbPluginApi) {
     void host
       .call(
         "callTool",
-        { name: "end_session", arguments: {}, session: active.label, grants: grantsForHost(active.hostId) },
+        { name: "end_session", arguments: {}, session: active.label, grants: grantsForHost(active.hostId, "end_session") },
         { hostId: active.hostId },
       )
       .catch((error: unknown) => bb.log.debug(`end_session for ${threadId} failed: ${errorMessage(error)}`));
@@ -1281,6 +1369,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(() => {
     activeSessions.clear();
+    profileGrantHosts.clear();
+    profileGrantHostEpochs.clear();
     hostByThread.clear();
     providerByThread.clear();
     statusRefreshedAt.clear();

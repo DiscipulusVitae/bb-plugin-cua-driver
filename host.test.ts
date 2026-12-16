@@ -574,6 +574,168 @@ describe("cua host entry", () => {
     await harness.experimental_dispose();
   });
 
+  it("uses Windows health_report for readiness instead of trusting daemonRunning", async () => {
+    const server = fakeMcpServer([{ name: "list_apps", inputSchema: { type: "object", properties: {} } }]);
+    let statusCode = 0;
+    let health: ExecResult = {
+      code: 0,
+      stdout: JSON.stringify({
+        overall: "ok",
+        checks: [
+          { name: "binary_version", status: "pass", message: "cua-driver 0.73.7" },
+          { name: "platform_supported", status: "pass" },
+          { name: "session_active", status: "pass", message: "MCP session is active." },
+          { name: "bundle_identity", status: "skip", message: "not applicable on Windows" },
+          { name: "tcc_accessibility", status: "skip", message: "not applicable on Windows" },
+          { name: "tcc_screen_recording", status: "skip", message: "not applicable on Windows" },
+          { name: "ax_capability", status: "pass" },
+          { name: "screen_capture_capability", status: "pass" },
+        ],
+      }),
+      stderr: "",
+    };
+    const binaryPath = "C:\\Users\\D\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe";
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command !== binaryPath) return { code: 1, stdout: "", stderr: "" };
+      if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+      if (args.includes("status")) {
+        return statusCode === 0
+          ? { code: 0, stdout: "Cua Driver daemon is running\n  socket: \\\\.\\pipe\\cua-driver\n  pid: 23732\n", stderr: "" }
+          : { code: 1, stdout: "", stderr: "" };
+      }
+      if (args.includes("health_report")) return health;
+      if (args.includes("check-update")) {
+        return { code: 0, stdout: JSON.stringify({ latest_version: "0.73.7", update_available: false }), stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const { entry } = deps({
+      platform: "win32",
+      uid: null,
+      env: { PATH: "", LOCALAPPDATA: "C:\\Users\\D\\AppData\\Local" },
+      homeDir: "C:\\Users\\D",
+      fileExists: async (path) => path === binaryPath,
+      exec,
+      server,
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    const healthy = await harness.experimental_call("status", { probeDaemon: true });
+    expect(healthy).toMatchObject({
+      platform: "win32",
+      installed: true,
+      version: "0.73.7",
+      daemonRunning: true,
+      ready: true,
+      health: { overall: "ok", capabilities: { accessibility: true, capture: true, input: null } },
+    });
+    expect(exec).toHaveBeenCalledWith(binaryPath, ["call", "health_report"], expect.any(Number));
+
+    health = {
+      code: 0,
+      stdout: JSON.stringify({
+        overall: "degraded",
+        checks: [{ name: "ax_capability", status: "fail", message: "UIAutomation unavailable" }],
+      }),
+      stderr: "",
+    };
+    const degraded = await harness.experimental_call("status", { probeDaemon: true });
+    expect(degraded).toMatchObject({
+      daemonRunning: true,
+      ready: false,
+      health: { overall: "degraded", capabilities: { accessibility: false } },
+    });
+
+    health = { code: 1, stdout: "", stderr: "probe failed" };
+    const unknown = await harness.experimental_call("status", { probeDaemon: true });
+    expect(unknown).toMatchObject({
+      daemonRunning: true,
+      ready: false,
+      health: { overall: "unknown" },
+    });
+
+    statusCode = 1;
+    const stopped = await harness.experimental_call("status", { probeDaemon: true });
+    expect(stopped).toMatchObject({
+      daemonRunning: false,
+      ready: false,
+      health: { overall: "stopped" },
+    });
+    await harness.experimental_dispose();
+  });
+
+  it("keeps default Linux endpoints usable without a launch grant while failing existing_profile attach closed", async () => {
+    const server = fakeMcpServer([
+      { name: "list_apps", inputSchema: { type: "object", properties: {} } },
+      { name: "browser_prepare", inputSchema: { type: "object", properties: { session: { type: "string" }, strategy: { type: "object" } } } },
+    ]);
+    let daemonArgs = "serve";
+    const exec = vi.fn(async (command: string, args: readonly string[]): Promise<ExecResult> => {
+      if (command === "ps") {
+        return { code: 0, stdout: `1002 4444 /home/d/.local/bin/cua-driver ${daemonArgs}\n`, stderr: "" };
+      }
+      if (command === "/home/d/.local/bin/cua-driver") {
+        if (args.includes("--version")) return { code: 0, stdout: "cua-driver 0.73.7\n", stderr: "" };
+        if (args[0] === "status") return { code: 0, stdout: "Cua Driver daemon is running\n  pid: 4444\n", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    });
+    const { entry, spawnMcp } = deps({
+      platform: "linux",
+      uid: 1002,
+      env: { PATH: "/usr/bin", HOME: "/home/d" },
+      homeDir: "/home/d",
+      fileExists: async (path) => path === "/home/d/.local/bin/cua-driver",
+      exec,
+      server,
+    });
+    const harness = experimental_createHostEntryHarness(entry);
+
+    await expect(
+      harness.experimental_call("callTool", {
+        name: "list_apps",
+        arguments: {},
+        session: "bb-owned",
+        grants: [],
+      }),
+    ).resolves.toMatchObject({ isError: false });
+    expect(spawnMcp).toHaveBeenCalledTimes(1);
+    expect(exec).not.toHaveBeenCalledWith("powershell.exe", expect.anything(), expect.anything());
+
+    await expect(
+      harness.experimental_call("callTool", {
+        name: "browser_prepare",
+        arguments: { strategy: { kind: "existing_profile" } },
+        session: "bb-owned",
+        grants: ["existing-profile"],
+      }),
+    ).rejects.toThrow(/--grant existing-profile/);
+    expect(spawnMcp).toHaveBeenCalledTimes(1);
+
+    // The failed privileged attach did not break the ordinary connection.
+    await expect(
+      harness.experimental_call("callTool", {
+        name: "list_apps",
+        arguments: {},
+        session: "bb-owned",
+        grants: [],
+      }),
+    ).resolves.toMatchObject({ isError: false });
+    expect(spawnMcp).toHaveBeenCalledTimes(1);
+
+    daemonArgs = "serve --grant existing-profile";
+    await expect(
+      harness.experimental_call("callTool", {
+        name: "browser_prepare",
+        arguments: { strategy: { kind: "existing_profile" } },
+        session: "bb-owned",
+        grants: ["existing-profile"],
+      }),
+    ).resolves.toMatchObject({ isError: false });
+    expect(spawnMcp).toHaveBeenCalledTimes(2);
+    await harness.experimental_dispose();
+  });
+
   it("cancels in-flight connect on explicit disconnect instead of retrying stale privileged grants", async () => {
     const server = fakeMcpServer([{ name: "browser_prepare", inputSchema: { type: "object", properties: {} } }]);
     let releaseInit!: () => void;
