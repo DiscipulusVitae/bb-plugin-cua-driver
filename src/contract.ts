@@ -54,6 +54,10 @@ export const driverEndpointSchema = z
     socketPath: z.string().nullable(),
     generation: z.string().nullable(),
     supportsExistingProfileGrant: z.boolean().optional(),
+    ownerMode: z.enum(["GUI_OPERATOR", "HEADLESS_SERVICE"]).nullable().optional(),
+    ownerGeneration: z.string().nullable().optional(),
+    chromePid: z.number().int().positive().nullable().optional(),
+    allowedWindowIds: z.array(z.number().int().positive()).nullable().optional(),
   })
   .strict();
 export type DriverEndpoint = z.infer<typeof driverEndpointSchema>;

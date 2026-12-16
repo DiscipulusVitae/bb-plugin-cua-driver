@@ -1046,9 +1046,11 @@ describe("cua-driver server", () => {
     expect(rpcCalls).toEqual(expect.arrayContaining(["install", "grantPermissions"]));
   });
 
-  it("enforces V11 authorized-host signedInBrowserProfiles revocation (including page & CLI), blocks desktop input, and never replays mutations", async () => {
-    const dispatched: Array<{ name: string; grants: string[]; session?: string }> = [];
+  it("enforces authorized-host foreground browser input, profile revocation, desktop denials, and no replay", async () => {
+    const dispatched: Array<{ name: string; grants: string[]; session?: string; arguments?: Record<string, unknown> }> = [];
     let simulateEndedSessionOnce = false;
+    let ownerMode: "GUI_OPERATOR" | "HEADLESS_SERVICE" = "GUI_OPERATOR";
+    let geometryReady = true;
     const { bb, harness } = await createFakePluginHost({
       pluginId: "cua-driver",
       settings: { mode: "cua-everywhere", signedInBrowserProfiles: true, passthroughTools: true },
@@ -1073,12 +1075,16 @@ describe("cua-driver server", () => {
               socketPath: "/run/user/1002/bb-cua-agent-chrome/g1/cua.sock",
               generation: "g1",
               supportsExistingProfileGrant: true,
+              ownerMode,
+              ownerGeneration: geometryReady ? "owner-g1" : null,
+              chromePid: geometryReady ? 9001 : null,
+              allowedWindowIds: geometryReady ? [1] : null,
             },
           });
         }
         if (method === "callTool") {
-          const call = input as { name: string; grants: string[]; session?: string };
-          dispatched.push({ name: call.name, grants: call.grants, session: call.session });
+          const call = input as { name: string; arguments: Record<string, unknown>; grants: string[]; session?: string };
+          dispatched.push({ name: call.name, arguments: call.arguments, grants: call.grants, session: call.session });
           if (simulateEndedSessionOnce) {
             simulateEndedSessionOnce = false;
             return { content: [{ type: "text", text: "Unknown session label" }], isError: true };
@@ -1094,7 +1100,17 @@ describe("cua-driver server", () => {
     });
     await plugin(bb);
 
-    // Blocks desktop click & foreground prepare on authorized-host across typed, passthrough, and CLI
+    await harness.behavior.callAgentTool("cua_status", {}, { threadId: "thr_ag" });
+    const guiConfiguration = await harness.behavior.resolveAgentConfiguration({
+      ...context("acp-antigravity", "host_ag"),
+      thread: { id: "thr_ag", title: null, parentThreadId: null, sourceThreadId: null },
+    });
+    expect(
+      (guiConfiguration.tools.find((tool) => tool.name === "cua_browser_click")?.inputSchema as { properties: Record<string, { default?: string }> })
+        .properties.delivery_mode.default,
+    ).toBe("foreground");
+
+    // Blocks desktop input & foreground prepare while allowing only signed-profile exact-tab foreground input.
     await harness.behavior.resolveAgentConfiguration({ ...context("acp-antigravity", "host_ag"), thread: { id: "thr_ag", title: null, parentThreadId: null, sourceThreadId: null } });
     expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 9001 }, { threadId: "thr_ag" })).isError).toBe(true);
     expect(
@@ -1111,25 +1127,83 @@ describe("cua-driver server", () => {
         ),
       ).isError,
     ).toBe(true);
+    const foregroundPointer = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_pointer",
+        { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(foregroundPointer.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ name: "browser_pointer", arguments: { delivery_mode: "foreground" } });
+    const foregroundViaCall = structured(
+      await harness.behavior.callAgentTool(
+        "cua_call",
+        { tool: "browser_pointer", arguments: { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" } },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(foregroundViaCall.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ name: "browser_pointer", arguments: { delivery_mode: "foreground" } });
+    const defaultForeground = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_click",
+        { target_id: "bt-1", tab_id: "tab-1", ref: "p1:1" },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(defaultForeground.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ name: "browser_click", arguments: { delivery_mode: "foreground" } });
+    const explicitBackground = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_click",
+        { target_id: "bt-1", tab_id: "tab-1", ref: "p1:1", delivery_mode: "background" },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(explicitBackground.isError).toBe(false);
+    expect(dispatched.at(-1)).toMatchObject({ name: "browser_click", arguments: { delivery_mode: "background" } });
+    const beforeSynthetic = dispatched.length;
     expect(
       structured(
         await harness.behavior.callAgentTool(
-          "cua_browser_pointer",
-          { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" },
+          "cua_browser_click",
+          { target_id: "bt-1", tab_id: "tab-1", ref: "p1:1", input_route: "dom_event" },
           { threadId: "thr_ag" },
         ),
       ).isError,
     ).toBe(true);
+    expect(dispatched.length).toBe(beforeSynthetic);
+    ownerMode = "HEADLESS_SERVICE";
+    await harness.behavior.callAgentTool("cua_status", {}, { threadId: "thr_ag" });
+    const headlessConfiguration = await harness.behavior.resolveAgentConfiguration({
+      ...context("acp-antigravity", "host_ag"),
+      thread: { id: "thr_ag", title: null, parentThreadId: null, sourceThreadId: null },
+    });
     expect(
-      structured(
-        await harness.behavior.callAgentTool(
-          "cua_call",
-          { tool: "browser_pointer", arguments: { target_id: "bt-1", tab_id: "tab-1", action: "scroll", delivery_mode: "foreground" } },
-          { threadId: "thr_ag" },
-        ),
-      ).isError,
-    ).toBe(true);
-    expect((await harness.behavior.runCli(["call", "browser_pointer", '{"target_id":"bt-1","tab_id":"tab-1","action":"scroll","delivery_mode":"foreground"}'])).exitCode).toBe(1);
+      (headlessConfiguration.tools.find((tool) => tool.name === "cua_browser_click")?.inputSchema as { properties: Record<string, { default?: string }> })
+        .properties.delivery_mode.default,
+    ).toBe("background");
+    const headlessDefault = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_click",
+        { target_id: "bt-1", tab_id: "tab-1", ref: "p1:1" },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(headlessDefault.isError).toBe(false);
+    expect(dispatched.at(-1)?.arguments).not.toHaveProperty("delivery_mode");
+    expect((await harness.behavior.runCli(["call", "browser_pointer", '{"target_id":"bt-1","tab_id":"tab-1","action":"scroll","delivery_mode":"foreground"}'])).exitCode).toBe(0);
+    geometryReady = false;
+    await harness.behavior.callAgentTool("cua_status", {}, { threadId: "thr_ag" });
+    const noGeometry = structured(
+      await harness.behavior.callAgentTool(
+        "cua_browser_pointer",
+        { target_id: "bt-1", tab_id: "tab-1", action: "hover", delivery_mode: "foreground" },
+        { threadId: "thr_ag" },
+      ),
+    );
+    expect(noGeometry.isError).toBe(true);
     expect(
       structured(
         await harness.behavior.callAgentTool(

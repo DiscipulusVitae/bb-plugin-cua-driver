@@ -7,6 +7,8 @@ import {
   advertisedSchema,
   classifyUpstreamTool,
   checkAuthorizedHostToolRestriction,
+  preferredAuthorizedHostDeliveryMode,
+  withDeliveryModeDefault,
   overridableSchema,
   sanitizeProviderSchema,
   schemaAcceptsSession,
@@ -24,6 +26,21 @@ describe("catalog", () => {
   it("enforces the authorized-host browser boundary across discovery and typed tool policy", () => {
     expect(TARGETED_BROWSER_TOOLS.has("browser_motion_policy")).toBe(true);
     expect(checkAuthorizedHostToolRestriction("browser_pointer", { delivery_mode: "foreground" })).toMatch(/Delivery mode/);
+    expect(
+      checkAuthorizedHostToolRestriction("browser_pointer", { delivery_mode: "foreground" }, { allowForegroundBrowserInput: true }),
+    ).toBeNull();
+    expect(
+      checkAuthorizedHostToolRestriction("browser_click", { delivery_mode: "foreground", input_route: "dom_event" }, { allowForegroundBrowserInput: true }),
+    ).toMatch(/synthetic/);
+    expect(
+      checkAuthorizedHostToolRestriction("browser_pointer", { delivery_mode: "foreground", input_route: "dom_event" }, { allowForegroundBrowserInput: true }),
+    ).toMatch(/synthetic/);
+    expect(checkAuthorizedHostToolRestriction("browser_prepare", { delivery_mode: "foreground" }, { allowForegroundBrowserInput: true })).toMatch(
+      /Delivery mode/,
+    );
+    expect(checkAuthorizedHostToolRestriction("get_window_state", { delivery_mode: "foreground" }, { allowForegroundBrowserInput: true })).toMatch(
+      /Desktop input, capture/,
+    );
     expect(checkAuthorizedHostToolRestriction("get_window_state", {})).toMatch(/Desktop input, capture/);
     expect(checkAuthorizedHostToolRestriction("page", {})).toMatch(/Legacy "page" tool is blocked/);
     expect(checkAuthorizedHostToolRestriction("browser_prepare", {})).toMatch(/exact canonical Chrome.*pid and window_id/);
@@ -47,6 +64,21 @@ describe("catalog", () => {
     expect(
       checkAuthorizedHostToolRestriction("browser_prepare", { pid: 1, window_id: 1, strategy: { kind: "existing_profile" } }),
     ).toBeNull();
+  });
+
+  it("prefers foreground only for GUI operator with the signed-profile grant and exact verified geometry", () => {
+    expect(preferredAuthorizedHostDeliveryMode("browser_click", "GUI_OPERATOR", true, true)).toBe("foreground");
+    expect(preferredAuthorizedHostDeliveryMode("browser_pointer", "GUI_OPERATOR", true, true)).toBe("foreground");
+    expect(preferredAuthorizedHostDeliveryMode("browser_click", "GUI_OPERATOR", true, false)).toBeNull();
+    expect(preferredAuthorizedHostDeliveryMode("browser_click", "HEADLESS_SERVICE", true, true)).toBeNull();
+    expect(preferredAuthorizedHostDeliveryMode("browser_click", "GUI_OPERATOR", false, true)).toBeNull();
+    expect(preferredAuthorizedHostDeliveryMode("browser_type", "GUI_OPERATOR", true, true)).toBeNull();
+    expect(withDeliveryModeDefault(UPSTREAM_SCHEMAS.browser_click!, "foreground").properties).toMatchObject({
+      delivery_mode: expect.objectContaining({ default: "foreground" }),
+    });
+    expect(withDeliveryModeDefault(UPSTREAM_SCHEMAS.browser_click!, "background").properties).toMatchObject({
+      delivery_mode: expect.objectContaining({ default: "background" }),
+    });
   });
 
   it("advertises Cua Driver's own schema for every upstream tool, without the plugin-owned session", () => {

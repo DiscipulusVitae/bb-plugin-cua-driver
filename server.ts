@@ -8,6 +8,8 @@ import {
   advertisedSchema,
   checkAuthorizedHostToolRestriction,
   classifyUpstreamTool,
+  preferredAuthorizedHostDeliveryMode,
+  withDeliveryModeDefault,
   overridableSchema,
   toolNamesForGroups,
   upstreamSchemaAcceptsSession,
@@ -149,6 +151,14 @@ function missingMacPermissions(status: DriverStatus): string[] {
 function isHelperStandby(status: DriverStatus | null | undefined): boolean {
   const mode = status?.endpoint?.mode;
   return (mode === "on-demand" || mode === "authorized-host") && status?.daemonRunning === false && status?.health?.overall === "standby";
+}
+
+function hasAuthorizedHostWindowGeometry(status: DriverStatus | null | undefined): boolean {
+  const endpoint = status?.endpoint;
+  return endpoint?.mode === "authorized-host" &&
+    typeof endpoint.ownerGeneration === "string" && endpoint.ownerGeneration.length > 0 &&
+    typeof endpoint.chromePid === "number" && endpoint.chromePid > 0 &&
+    Array.isArray(endpoint.allowedWindowIds) && endpoint.allowedWindowIds.length > 0;
 }
 
 function readinessLine(status: DriverStatus | null): string {
@@ -319,7 +329,7 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Signed-in browser profiles",
       description:
-        "Let browser tools attach to an existing, signed-in Chrome or Edge window. On macOS this restarts Cua Driver with --grant existing-profile. Turning it off blocks those attaches at once; the running service keeps the grant until it restarts (cua-driver stop).",
+        "Let browser tools attach to an existing, signed-in Chrome or Edge window. On authorized Chrome (agent), this also enables scoped foreground browser clicks and pointer actions on explicitly bound tabs. It does not enable desktop input/capture, new profile launches, or bypass system/browser confirmations. On macOS this restarts Cua Driver with --grant existing-profile. Turning it off blocks those attaches at once; the running service keeps the grant until it restarts (cua-driver stop).",
       default: false,
     },
     sessionPrefix: {
@@ -628,7 +638,13 @@ export default async function plugin(bb: BbPluginApi) {
       return "Clipboard tools are disabled in Computer Use settings.";
     }
     if (options.hostId !== undefined && statusCache.get(options.hostId)?.endpoint?.mode === "authorized-host") {
-      const restricted = checkAuthorizedHostToolRestriction(upstream, args);
+      const status = statusCache.get(options.hostId);
+      const allowForegroundBrowserInput =
+        snapshot.signedInBrowserProfiles &&
+        status?.endpoint?.mode === "authorized-host" &&
+        (status.endpoint.ownerMode === "GUI_OPERATOR" || status.endpoint.ownerMode === "HEADLESS_SERVICE") &&
+        hasAuthorizedHostWindowGeometry(status);
+      const restricted = checkAuthorizedHostToolRestriction(upstream, args, { allowForegroundBrowserInput });
       if (restricted !== null) return restricted;
       if (!snapshot.signedInBrowserProfiles && upstream === "page") {
         return `Signed-in browser profiles are turned off; "${upstream}" cannot inspect the shared browser without explicit approval.`;
@@ -746,7 +762,26 @@ export default async function plugin(bb: BbPluginApi) {
     const guidance = setupGuidance(status, hostId, name);
     if (guidance !== null) return failure(guidance);
 
-    const result = await callDriver(hostId, name, cleanArgs, options);
+    const deliveryMode = preferredAuthorizedHostDeliveryMode(
+      name,
+      status.endpoint?.mode === "authorized-host" ? status.endpoint.ownerMode : null,
+      snapshot.signedInBrowserProfiles,
+      hasAuthorizedHostWindowGeometry(status),
+    );
+    const effectiveArgs =
+      cleanArgs.delivery_mode === undefined && deliveryMode !== null
+        ? { ...cleanArgs, delivery_mode: deliveryMode }
+        : cleanArgs;
+    if (status.endpoint?.mode === "authorized-host") {
+      const restriction = checkAuthorizedHostToolRestriction(name, effectiveArgs, {
+        allowForegroundBrowserInput:
+          snapshot.signedInBrowserProfiles &&
+          (status.endpoint.ownerMode === "GUI_OPERATOR" || status.endpoint.ownerMode === "HEADLESS_SERVICE") &&
+          hasAuthorizedHostWindowGeometry(status),
+      });
+      if (restriction !== null) return failure(restriction);
+    }
+    const result = await callDriver(hostId, name, effectiveArgs, options);
     if (!isPermissionFailure(result)) return result;
 
     const refreshed = await refreshStatus(hostId, true, options.signal).catch(() => status);
@@ -873,13 +908,31 @@ export default async function plugin(bb: BbPluginApi) {
     if (entry === undefined || entry.upstream === null) return name;
     const status = statusCache.get(hostId);
     const version = status?.version ?? null;
-    if (version === null || version === UPSTREAM_DRIVER_VERSION) return name;
+    const preferredMode = preferredAuthorizedHostDeliveryMode(
+      entry.upstream,
+      status?.endpoint?.mode === "authorized-host" ? status.endpoint.ownerMode : null,
+      snapshot.signedInBrowserProfiles,
+      hasAuthorizedHostWindowGeometry(status),
+    );
+    if (version === null || version === UPSTREAM_DRIVER_VERSION) {
+      if (preferredMode === null) return name;
+      return { name, parameters: withDeliveryModeDefault(advertisedSchema(entry.inputSchema), preferredMode) };
+    }
     const generation = status?.endpoint?.generation ?? null;
     const live = liveSchemas.get(hostId);
     if (live?.version !== version) return name;
     if (live.generation !== generation) return name;
     const schema = live.schemas.get(entry.upstream);
-    return schema === undefined ? name : { name, parameters: schema };
+    if (schema !== undefined) {
+      const advertised = advertisedSchema(schema);
+      return preferredMode === null
+        ? { name, parameters: advertised }
+        : { name, parameters: withDeliveryModeDefault(advertised, preferredMode) };
+    }
+    if (preferredMode !== null) {
+      return { name, parameters: withDeliveryModeDefault(advertisedSchema(entry.inputSchema), preferredMode) };
+    }
+    return name;
   }
 
   bb.agents.configure((context) => {
@@ -894,6 +947,7 @@ export default async function plugin(bb: BbPluginApi) {
       instructions: [
         `Cua Driver computer use is available on ${context.host.name} through the cua_* tools.`,
         readinessLine(status),
+        "On authorized Chrome (agent), browser_click and browser_pointer are limited to an exact, selected tab. GUI_OPERATOR defaults these tools to foreground when owner and WinRects geometry are verified; HEADLESS_SERVICE defaults to background, with explicit foreground available when requested. If background returns a structured pre-dispatch trust refusal, you may choose foreground explicitly; never retry when dispatch may have occurred.",
         `If a tool reports that setup is required, stop and give the user its ${SETTINGS_PATH} link instead of retrying.`,
         "Follow the cua-computer-use skill: snapshot with cua_get_window_state before every element action and verify afterwards.",
       ].join("\n"),
