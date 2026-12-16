@@ -630,6 +630,26 @@ describe("cua-driver server", () => {
     expect(hostCalls.length).toBeGreaterThan(0);
   });
 
+  it("reports a stopped default endpoint as on-demand instead of not ready", async () => {
+    const stopped = readyStatus({
+      platform: "linux",
+      version: "0.73.7",
+      daemonRunning: false,
+      ready: false,
+      health: { overall: "stopped", summary: "Cua Driver daemon is not running." },
+      endpoint: null,
+      permissions: null,
+      connected: true,
+      toolCount: 66,
+    });
+    const { harness } = await load({ status: stopped });
+
+    const st = structured(await harness.behavior.callAgentTool("cua_status", {}));
+    expect(st.content[0]?.text).toContain("first call starts it on demand");
+    expect(st.content[0]?.text).not.toContain("NOT ready");
+    expect(structured(await harness.behavior.callAgentTool("cua_click", { pid: 4 })).isError).toBe(false);
+  });
+
   it("blocks concurrent revocation occurring during async status resolution before dispatch", async () => {
     let releaseStatus!: () => void;
     const statusGate = new Promise<void>((resolve) => {
