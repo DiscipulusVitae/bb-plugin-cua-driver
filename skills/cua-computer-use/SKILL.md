@@ -6,7 +6,9 @@ description: Drive native desktop apps and browser windows on the thread's machi
 # Computer use with Cua Driver
 
 The `cua_*` tools run on the machine that owns this thread's environment.
-They act in the background by default: no focus steal, no cursor hijack.
+They act in the background by default: no focus steal, no cursor hijack, except
+for the scoped VPS `GUI_OPERATOR` preferred-foreground lane in **Route and host
+preflight**.
 This skill is condensed from the upstream Cua Driver skill pack (MIT, Cua AI,
 Inc.); tool names here carry the `cua_` prefix.
 
@@ -19,11 +21,12 @@ postconditions. Existing standing authorization still lets an agent select a sup
 delivery mode without extra approval ceremony.
 
 - **General GUI work:** BB `cua_*` bridge tools and native provider `mcp__cua_driver__*` are
-  separate routes. Bind the exact authorized app/window target. Prefer background; foreground is
-  allowed only when that route supports it and existing escalation rules and user authorization
-  permit it. `dom_event` is synthetic and cannot prove trusted input. A refusal is an ordinary
-  result, not success; report the actual refusal and practical supported alternatives without
-  bypassing gates.
+  separate routes. Bind the exact authorized app/window target. Prefer background except where
+  the scoped validated VPS `GUI_OPERATOR` lane below prefers foreground under standing
+  authorization; otherwise foreground is allowed only when that route supports it and existing
+  escalation rules and user authorization permit it. `dom_event` is synthetic and cannot prove
+  trusted input. A refusal is an ordinary result, not success; report the actual refusal and
+  practical supported alternatives without bypassing gates.
 - **Validated VPS Chrome (agent) existing-profile lane only:** use the authorized BB VPS
   host-terminal route for `agent-chrome-operator --status --json`; require exit 0 with
   `HEADLESS_SERVICE` or `GUI_OPERATOR`, then require a current `authorized-host` ready endpoint
@@ -66,6 +69,11 @@ See the [agent-browser VPS owner-status contract](https://github.com/DiscipulusV
    the screenshot you already have.
 5. Foreground delivery → `delivery_mode: "foreground"`, only after a refusal
    or a confirmed no-op, and only if the user accepts visible control.
+   Scoped exception: the validated VPS `GUI_OPERATOR` existing-profile
+   `authorized-host` lane, with Signed-in browser profiles enabled and its exact
+   selected-tab/target/owner/geometry gates, prefers foreground for
+   `browser_click`/`browser_pointer` under standing authorization without prior
+   refusal/no-op or extra per-action consent (see Route and host preflight).
 6. Desktop scope → `cua_get_desktop_state` plus `scope: "desktop"` as a last
    resort for screen-absolute work.
 
@@ -132,6 +140,9 @@ from `refs` in a `snapshot_format: "semantic_v2"` read, narrowed with `query`.
 - Do not launch apps or run destructive GUI steps (delete, send, submit,
   close unsaved work) without explicit user intent for that step.
 - Do not compute pixel coordinates from the tree; take them from the image.
-- Do not use foreground delivery to "just make it work"; it steals focus from
-  the user.
+- Use foreground delivery only where Route and host preflight permits it. In
+  particular, the scoped VPS `GUI_OPERATOR` existing-profile `authorized-host`
+  lane with Signed-in browser profiles enabled prefers it for
+  `browser_click`/`browser_pointer` under standing authorization; elsewhere do
+  not use it to "just make it work" because it steals focus from the user.
 - Do not replace verified Cua actions with shell scripts that poke the UI.
