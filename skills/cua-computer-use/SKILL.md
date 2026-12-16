@@ -41,7 +41,9 @@ delivery mode without extra approval ceremony.
   tab and fresh owner/WinRects gates. With Signed-in browser profiles enabled, `GUI_OPERATOR`
   prefers `delivery_mode: "foreground"` (trusted input) under standing authorization;
   `HEADLESS_SERVICE` keeps `background` as the default and supports explicit `foreground` when
-  the target is verified (code/unit coverage; not live-confirmed on VPS). Other actions, modes,
+  the target is verified (live-confirmed on VPS against an owned fixture: default background click
+  returned pre-dispatch `browser_input_trust_unavailable` with no effect, then explicit foreground
+  click and pointer hover produced trusted readbacks with zero unintended clicks). Other actions, modes,
   and hosts keep their existing supported behavior; foreground is not implied everywhere, and no
   blanket ban is added.
 - **Refusals and replay:** a structured pre-dispatch refusal such as
